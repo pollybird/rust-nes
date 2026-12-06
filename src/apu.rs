@@ -484,6 +484,11 @@ impl Apu {
         self.irq_occurred && !self.mode_irq_inhibit
     }
 
+    /// True when $4017 bit 6 has silenced the frame-counter IRQ.
+    pub fn irq_inhibited(&self) -> bool {
+        self.mode_irq_inhibit
+    }
+
     /// Advance APU by n CPU cycles and push any crossed audio samples to the ring.
     pub fn advance(&mut self, n: u32) {
         for _ in 0..n {

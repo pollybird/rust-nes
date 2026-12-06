@@ -243,15 +243,10 @@ impl Bus for Console {
                 self.ctl2.strobe_write(strobe);
             }
             0x4017 => {
-                // some games strobe via 4017 (e.g., 2-player via serial); treat as strobe too
-                if val & 1 != 0 {
-                    // strobe pulse
-                    self.ctl1.strobe_write(true);
-                    self.ctl2.strobe_write(true);
-                }
-                // U four-player adapter clocked bits ignored (approx)
-                self.ctl1.strobe_write(false);
-                self.ctl2.strobe_write(false);
+                // APU frame counter. Forwarding this is required: games write
+                // $40 here to inhibit the frame IRQ, and the write also clears
+                // and acknowledges a pending one.
+                self.apu.write(0x4017, val);
             }
             0x4018..=0x5FFF => {}
             0x6000..=0x7FFF => {
@@ -337,4 +332,45 @@ pub fn smoke_test() {
         "SMOKE OK: frames={} vblanks={} painted_frames={}",
         con.ppu.frame, counter, painted_frames
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rom::RomInfo;
+
+    fn nrom_rom() -> Rom {
+        Rom {
+            info: RomInfo {
+                mapper: 0,
+                submapper: 0,
+                prg_banks_16k: 1,
+                chr_banks_8k: 1,
+                mirroring_vertical: false,
+                battery: false,
+                trainer: false,
+                four_screen: false,
+                prg_ram_size: 0,
+                is_nes20: false,
+                title: String::new(),
+            },
+            prg: vec![0; 0x4000],
+            chr: vec![0; 0x2000],
+            trainer_data: None,
+        }
+    }
+
+    #[test]
+    fn writes_to_4017_reach_the_apu_frame_counter() {
+        // Regression: $4017 used to be decoded as a controller strobe only, so
+        // the APU never saw the "inhibit frame IRQ" write. Games such as
+        // Ninja Gaiden II then took a stray IRQ into their MMC3 handler and
+        // hung with latch = 0.
+        let mut c = Console::new(nrom_rom()).unwrap();
+        assert!(!c.apu.irq_inhibited());
+        c.write(0x4017, 0x40);
+        assert!(c.apu.irq_inhibited());
+        c.write(0x4017, 0x00);
+        assert!(!c.apu.irq_inhibited());
+    }
 }
