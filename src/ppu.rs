@@ -37,6 +37,8 @@ pub struct Ppu {
     pub vram: [u8; 4096],
     pub oam: [u8; 256],
     pub pal: [u8; 32],
+    /// iNES header asked for four independent nametables (no mirroring)
+    pub four_screen: bool,
 
     /// current video-address register, bits: 0-4 coarse x, 5-9 coarse y,
     /// 10 vertical-nametable bit, 11-13 fine y.
@@ -77,6 +79,7 @@ impl Ppu {
             vram: [0; 4096],
             oam: [0; 256],
             pal: [0x3F; 32],
+            four_screen: false,
             v: 0,
             t: 0,
             x: 0,
@@ -148,10 +151,19 @@ impl Ppu {
             }
             4 => self.oam[self.oam_addr as usize],
             7 => {
-                let ret = self.read_buf;
                 let addr = self.v & 0x3FFF;
-                self.read_buf = self.mem_read(addr, mapper);
-                self.v = self.v.wrapping_add(if self.ctrl & 4 != 0 { 32 } else { 1 });
+                let step = if self.ctrl & 4 != 0 { 32 } else { 1 };
+                let ret = if addr & 0x3F00 == 0x3F00 {
+                    // palette reads are immediate; the buffer receives the
+                    // nametable byte "underneath" the palette address
+                    self.read_buf = self.mem_read(addr & 0x2FFF, mapper);
+                    self.mem_read(addr, mapper)
+                } else {
+                    let buffered = self.read_buf;
+                    self.read_buf = self.mem_read(addr, mapper);
+                    buffered
+                };
+                self.v = self.v.wrapping_add(step);
                 ret
             }
             _ => self.read_buf,
@@ -207,33 +219,16 @@ impl Ppu {
         match addr & 0x3FFF {
             0x0000..=0x1FFF => mapper.chr_read(addr & 0x1FFF),
             0x2000..=0x3EFF => {
-                let nt_addr = addr - 0x2000;
-                let coarse_x = (nt_addr % 32) as u8; // 0..31
-                let coarse_y = (nt_addr / 32 % 30) as u8;
-                let raw = if nt_addr >= 0x800 {
-                    if nt_addr < 0xC00 {
-                        2
-                    } else {
-                        3
-                    }
-                } else if nt_addr >= 0x400 {
-                    1
-                } else {
-                    0
+                let nt_addr = (addr - 0x2000) & 0x0FFF; // $3000-$3EFF mirrors $2000
+                let coarse_x = (nt_addr % 32) as u8;
+                let raw = match nt_addr {
+                    0x000..=0x3FF => 0,
+                    0x400..=0x7FF => 1,
+                    0x800..=0xBFF => 2,
+                    _ => 3,
                 };
-                let _ = (coarse_x, coarse_y);
-                let phys = mapper.name_table(raw, (coarse_x & 0x1F) >= 16);
-                let mirror = mapper.mirroring();
-                let final_phys = if phys != raw {
-                    phys // mapper explicitly overrides
-                } else {
-                    match mirror {
-                        0 => raw >> 1, // horizontal mirroring: pages stacked vertically
-                        1 => raw & 1,  // vertical mirroring: pages side by side
-                        _ => raw,
-                    }
-                };
-                self.vram[(final_phys as usize) * 0x400 + (nt_addr & 0x3FF) as usize]
+                let phys = self.resolve_nt(raw, coarse_x >= 16, mapper);
+                self.vram[(phys as usize) * 0x400 + (nt_addr & 0x3FF) as usize]
             }
             0x3F00..=0x3FFF => {
                 let i = (addr & 0x1F) as usize;
@@ -252,31 +247,16 @@ impl Ppu {
         match addr & 0x3FFF {
             0x0000..=0x1FFF => mapper.chr_write(addr & 0x1FFF, val),
             0x2000..=0x3EFF => {
-                let nt_addr = addr - 0x2000;
+                let nt_addr = (addr - 0x2000) & 0x0FFF; // $3000-$3EFF mirrors $2000
                 let coarse_x = (nt_addr % 32) as u8;
-                let raw = if nt_addr >= 0x800 {
-                    if nt_addr < 0xC00 {
-                        2
-                    } else {
-                        3
-                    }
-                } else if nt_addr >= 0x400 {
-                    1
-                } else {
-                    0
+                let raw = match nt_addr {
+                    0x000..=0x3FF => 0,
+                    0x400..=0x7FF => 1,
+                    0x800..=0xBFF => 2,
+                    _ => 3,
                 };
-                let phys = mapper.name_table(raw, coarse_x >= 16);
-                let mirror = mapper.mirroring();
-                let final_phys = if phys != raw {
-                    phys
-                } else {
-                    match mirror {
-                        0 => raw >> 1,
-                        1 => raw & 1,
-                        _ => raw,
-                    }
-                };
-                self.vram[(final_phys as usize) * 0x400 + (nt_addr & 0x3FF) as usize] = val;
+                let phys = self.resolve_nt(raw, coarse_x >= 16, mapper);
+                self.vram[(phys as usize) * 0x400 + (nt_addr & 0x3FF) as usize] = val;
             }
             0x3F00..=0x3FFF => {
                 let mut i = (addr & 0x1F) as usize;
@@ -572,9 +552,11 @@ impl Ppu {
 
     #[inline]
     fn resolve_nt(&self, raw: u8, x_right: bool, mapper: &mut dyn Mapper) -> u8 {
-        let phys = mapper.name_table(raw, x_right);
-        if phys != raw {
+        if let Some(phys) = mapper.name_table(raw, x_right) {
             return phys;
+        }
+        if self.four_screen {
+            return raw;
         }
         match mapper.mirroring() {
             0 => raw >> 1,
@@ -615,5 +597,52 @@ mod tests {
         assert_eq!(ppu.line, 0);
         assert!(!ppu.vblank());
         assert!(ppu.frame_complete);
+    }
+
+    #[test]
+    fn four_screen_keeps_all_four_tables() {
+        let mut ppu = Ppu::new();
+        ppu.four_screen = true;
+        let mut m = Nrom::default_nrom(); // horizontal mirroring in header
+        ppu.mem_write(0x2000, 0x11, &mut m);
+        ppu.mem_write(0x2400, 0x22, &mut m);
+        ppu.mem_write(0x2800, 0x33, &mut m);
+        ppu.mem_write(0x2C00, 0x44, &mut m);
+        assert_eq!(ppu.mem_read(0x2000, &mut m), 0x11);
+        assert_eq!(ppu.mem_read(0x2400, &mut m), 0x22);
+        assert_eq!(ppu.mem_read(0x2800, &mut m), 0x33);
+        assert_eq!(ppu.mem_read(0x2C00, &mut m), 0x44);
+        // without four-screen the same writes would mirror
+        let mut mirrored = Ppu::new();
+        let mut m2 = Nrom::default_nrom();
+        mirrored.mem_write(0x2400, 0x55, &mut m2);
+        assert_eq!(mirrored.mem_read(0x2000, &mut m2), 0x55);
+    }
+
+    #[test]
+    fn nametable_3000_mirrors_2000() {
+        let mut ppu = Ppu::new();
+        let mut m = Nrom::default_nrom(); // horizontal mirroring
+        ppu.mem_write(0x2000, 0x77, &mut m);
+        assert_eq!(ppu.mem_read(0x3000, &mut m), 0x77);
+        ppu.mem_write(0x3C00, 0x88, &mut m);
+        assert_eq!(ppu.mem_read(0x2C00, &mut m), 0x88);
+    }
+
+    #[test]
+    fn ppudata_palette_read_is_immediate() {
+        let mut ppu = Ppu::new();
+        let mut m = Nrom::default_nrom();
+        ppu.mem_write(0x2F00, 0x55, &mut m); // nametable byte under $3F00
+        ppu.mem_write(0x3F00, 0x0F, &mut m);
+        ppu.mem_write(0x3F01, 0x21, &mut m);
+        // a palette read returns the palette value at once
+        ppu.v = 0x3F00;
+        assert_eq!(ppu.reg_read(7, &mut m), 0x0F);
+        // ...and refills the read buffer from the mirrored nametable address
+        ppu.v = 0x2005;
+        assert_eq!(ppu.reg_read(7, &mut m), 0x55);
+        ppu.v = 0x3F01;
+        assert_eq!(ppu.reg_read(7, &mut m), 0x21);
     }
 }

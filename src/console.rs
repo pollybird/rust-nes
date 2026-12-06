@@ -76,9 +76,7 @@ impl Console {
             rom.info.prg_ram_size
         };
         let mut ppu = Ppu::new();
-        if four_screen {
-            // four-screen needs its extra tables; the PPU always has 4KB VRAM
-        }
+        ppu.four_screen = four_screen;
         let mut sram = vec![0u8; sram_size.max(8192)];
         // iNES trainers are copied to CPU $7000-$71FF (SRAM offset $1000).
         if let Some(trainer) = rom.trainer_data.as_ref() {

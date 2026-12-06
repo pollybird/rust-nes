@@ -17,9 +17,10 @@ pub trait Mapper {
     fn mirroring(&self) -> u8;
     /// Override which physical VRAM nametable (0..3) the PPU should use for a
     /// raw nametable index; x_right tells whether the fetch is on the right
-    /// screen half (used by MMC2/4-style latch boards).
-    fn name_table(&self, raw: u8, _x_right: bool) -> u8 {
-        raw
+    /// screen half (used by MMC2/4-style latch boards). `None` means the board
+    /// does not override and the PPU should apply `mirroring()`.
+    fn name_table(&self, _raw: u8, _x_right: bool) -> Option<u8> {
+        None
     }
     fn sram_enabled(&self) -> bool {
         true
@@ -120,12 +121,6 @@ impl Mmc1 {
         match addr {
             0x8000..=0x9FFF => {
                 self.ctrl = val;
-                if val & 0x10 != 0 {
-                    // reset: disable for 6 cpu cycles; emulate with bit reset
-                    self.bit_cnt = 0;
-                    self.shift = 0;
-                    self.ctrl = val | 0x0C;
-                }
             }
             0xA000..=0xBFFF => self.chr_bank0 = val & 0x1F,
             0xC000..=0xDFFF => self.chr_bank1 = val & 0x1F,
@@ -146,20 +141,20 @@ impl Mapper for Mmc1 {
             return 0;
         }
         let off = match self.prg_mode() {
-            // 32K switching
+            // 32K switching (low bit of the bank number ignored)
             0 => {
                 let bank = (self.prg_bank as usize & 0xFE) * 0x4000;
                 bank + a
             }
-            // 8K fixed-last: first slot switches
+            // 16K switch at $8000, last 16K fixed at $C000
             1 => {
                 if a < 0x4000 {
                     self.prg_bank as usize * 0x4000 + a
                 } else {
-                    (prg_len - 0x4000) + (a - 0x4000)
+                    prg_len.saturating_sub(0x4000) + (a - 0x4000)
                 }
             }
-            // 8K fixed-first: second slot switches
+            // 16K fixed first at $8000, 16K switch at $C000
             2 => {
                 if a < 0x4000 {
                     a
@@ -167,12 +162,12 @@ impl Mapper for Mmc1 {
                     self.prg_bank as usize * 0x4000 + (a - 0x4000)
                 }
             }
-            // 8K fixed-second-to-last: second switches
+            // 16K switch at $8000, second-to-last 16K fixed at $C000
             _ => {
                 if a < 0x4000 {
-                    (prg_len - 0x8000) + a
+                    self.prg_bank as usize * 0x4000 + a
                 } else {
-                    self.prg_bank as usize * 0x4000 + (a - 0x4000)
+                    prg_len.saturating_sub(0x8000) + (a - 0x4000)
                 }
             }
         };
@@ -233,16 +228,19 @@ impl Mapper for Mmc1 {
             _ => 0,     // horizontal
         }
     }
-    fn name_table(&self, raw: u8, _x_right: bool) -> u8 {
+    fn name_table(&self, _raw: u8, _x_right: bool) -> Option<u8> {
         match self.ctrl & 3 {
-            0 => 0, // one-screen lower
-            1 => 1, // one-screen upper
-            2 => raw >> 1,
-            _ => raw & 1,
+            0 => Some(0), // one-screen lower
+            1 => Some(1), // one-screen upper
+            _ => None,    // vertical/horizontal handled by mirroring()
         }
     }
     fn sram_enabled(&self) -> bool {
-        self.ctrl & 0x08 != 0
+        // The 5-bit serial register can only carry control bits 0-4, so there is
+        // no reachable "PRG RAM disable" bit here; standard SxROM boards keep
+        // PRG RAM enabled. The old `ctrl & 0x08` test read a PRG mode bit and
+        // disabled saves whenever mode 0 or 2 was selected.
+        true
     }
 }
 
@@ -446,38 +444,33 @@ impl Mapper for Mmc3 {
         self.read_prg_slot(slot, off)
     }
     fn prg_write(&mut self, addr: u16, val: u8) {
-        // MMC3 hardware decode:
-        //   $8000 / $E000 (even): bank command
-        //   $8001 / $A001 / $E001 (odd): bank data -> regs[cmd & 7]
-        //   $A000 (even): PRG protect
-        //   $C000-$C003: IRQ control (any write acknowledges IRQ)
-        match addr {
-            0x8000 | 0xE000 => {
+        // MMC3 register map (each pair is mirrored over its 0x2000 block):
+        //   $8000 even: bank select      $8001 odd: bank data
+        //   $A000 even: mirroring        $A001 odd: PRG RAM protect
+        //   $C000 even: IRQ latch        $C001 odd: IRQ reload + ack
+        //   $E000 even: IRQ disable+ack  $E001 odd: IRQ enable
+        match addr & 0xE001 {
+            0x8000 => {
                 self.cmd = val & 0x3F;
                 self.chr_invert = val & 0x80 != 0;
                 self.prg_swap = val & 0x40 != 0;
             }
-            0x8001 | 0xA001 | 0xE001 => {
+            0x8001 => {
                 self.regs[(self.cmd & 7) as usize] = val;
             }
-            0xA000 => self.prg_protect = val & 0x40 != 0,
-            0xC000 => {
-                self.latch = val;
+            0xA000 => self.mir = if val & 1 == 0 { 1 } else { 0 },
+            0xA001 => self.prg_protect = val & 0x80 != 0,
+            0xC000 => self.latch = val,
+            0xC001 => {
+                // reload from the latch on the next clock and acknowledge
+                self.counter = 0;
                 self.irq_request = false;
             }
-            0xC001 => {
+            0xE000 => {
                 self.enable = false;
                 self.irq_request = false;
             }
-            0xC002 => {
-                self.counter = 0;
-                self.enable = true;
-                self.irq_request = false;
-            }
-            0xC003 => {
-                self.enable = true;
-                self.irq_request = false;
-            }
+            0xE001 => self.enable = true,
             _ => {}
         }
     }
@@ -504,14 +497,15 @@ impl Mapper for Mmc3 {
         self.irq_request = false;
     }
     fn scanline(&mut self, _line: u16) {
-        if self.enable {
-            if self.counter == 0 {
-                self.counter = self.latch;
-            }
-            self.counter = self.counter.wrapping_sub(1);
-            if self.counter == 0 {
-                self.irq_request = true;
-            }
+        // reload when the counter hits zero, otherwise decrement; an IRQ is
+        // raised when the counter reaches zero while enabled
+        if self.counter == 0 {
+            self.counter = self.latch;
+        } else {
+            self.counter -= 1;
+        }
+        if self.counter == 0 && self.enable {
+            self.irq_request = true;
         }
     }
     fn sram_enabled(&self) -> bool {
@@ -539,13 +533,13 @@ impl Axrom {
 
 impl Mapper for Axrom {
     fn prg_read(&mut self, addr: u16) -> u8 {
-        let n = self.prg.len() / 0x2000;
-        if n == 0 {
+        // AxROM maps one switchable 32K bank at $8000-$FFFF
+        if self.prg.len() < 0x8000 {
             return 0;
         }
-        let bank = (self.reg & 0x0F) as usize % n;
-        let off = (addr - 0x8000) as usize % 0x2000;
-        self.prg[bank * 0x2000 + off]
+        let banks = self.prg.len() / 0x8000;
+        let bank = (self.reg & 0x07) as usize % banks;
+        self.prg[bank * 0x8000 + (addr - 0x8000) as usize]
     }
     fn prg_write(&mut self, addr: u16, val: u8) {
         if addr >= 0x8000 {
@@ -563,12 +557,8 @@ impl Mapper for Axrom {
     fn mirroring(&self) -> u8 {
         2 // single screen, selected in name_table
     }
-    fn name_table(&self, _raw: u8, _x_right: bool) -> u8 {
-        if self.reg & 0x08 != 0 {
-            1
-        } else {
-            0
-        }
+    fn name_table(&self, _raw: u8, _x_right: bool) -> Option<u8> {
+        Some(if self.reg & 0x10 != 0 { 1 } else { 0 })
     }
 }
 
@@ -679,14 +669,11 @@ impl Mapper for Mmc2 {
             _ => 2,
         }
     }
-    fn name_table(&self, raw: u8, x_right: bool) -> u8 {
+    fn name_table(&self, _raw: u8, _x_right: bool) -> Option<u8> {
         match self.mir & 3 {
-            2 => 0,
-            3 => 1,
-            _ => {
-                let _ = (raw, x_right);
-                raw
-            }
+            2 => Some(0), // one-screen lower
+            3 => Some(1), // one-screen upper
+            _ => None,
         }
     }
     fn palette_access(&mut self, addr: u16, read: bool) {
@@ -902,16 +889,18 @@ mod tests {
         // fixed slots: $C000 = 8K unit 14, $E000 = unit 15 (both in 16K bank 7)
         assert_eq!(m.prg_read(0xC000), 7);
         assert_eq!(m.prg_read(0xE000), 7);
-        // IRQ: latch 2, arm via C002, expect request after 2 scanlines
+        // IRQ: latch 2, enable via $E001, reload via $C001
         m.prg_write(0xC000, 2);
-        m.prg_write(0xC002, 0);
-        assert!(!m.irq_active());
-        m.scanline(1);
-        assert!(!m.irq_active());
-        m.scanline(2);
-        assert!(m.irq_active());
-        // ack via $C001-$C003 write
+        m.prg_write(0xE001, 0);
         m.prg_write(0xC001, 0);
+        assert!(!m.irq_active());
+        m.scanline(1); // loads the latch (2)
+        assert!(!m.irq_active());
+        m.scanline(2); // 2 -> 1
+        assert!(!m.irq_active());
+        m.scanline(3); // 1 -> 0, IRQ
+        assert!(m.irq_active());
+        m.prg_write(0xE000, 0); // acknowledge
         assert!(!m.irq_active());
     }
 
@@ -939,11 +928,95 @@ mod tests {
     }
 
     #[test]
+    fn mmc1_mode3_switches_low_slot() {
+        let rom = synth_rom(1, 4, 0); // 64K PRG = 4 x 16K banks
+        let mut m = Mmc1::new(&rom);
+        // control: PRG mode 3 (bits 2-3 = 11), mirroring vertical (2)
+        let ctrl = 0b0000_1110u8;
+        for i in 0..5 {
+            m.prg_write(0x8000, (ctrl >> i) & 1);
+        }
+        for i in 0..5 {
+            m.prg_write(0xE000, (1 >> i) & 1); // bank 1
+        }
+        assert_eq!(m.prg_read(0x8000), 1); // low slot switches
+        assert_eq!(m.prg_read(0xC000), 2); // second-to-last bank is fixed
+    }
+
+    #[test]
+    fn mmc1_prg_ram_stays_enabled() {
+        let rom = synth_rom(1, 4, 0);
+        let mut m = Mmc1::new(&rom);
+        assert!(m.sram_enabled());
+        // switching PRG mode must not disable the cartridge RAM
+        for ctrl in [0b0000_0000u8, 0b0000_1100, 0b0001_1111] {
+            for i in 0..5 {
+                m.prg_write(0x8000, (ctrl >> i) & 1);
+            }
+            assert!(m.sram_enabled());
+        }
+    }
+
+    #[test]
+    fn mmc1_one_screen_name_table_is_explicit() {
+        let rom = synth_rom(1, 4, 0);
+        let mut m = Mmc1::new(&rom);
+        let mut write_ctrl = |m: &mut Mmc1, v: u8| {
+            for i in 0..5 {
+                m.prg_write(0x8000, (v >> i) & 1);
+            }
+        };
+        write_ctrl(&mut m, 0b0000_0000); // one-screen lower
+        assert_eq!(m.name_table(3, false), Some(0));
+        write_ctrl(&mut m, 0b0000_0001); // one-screen upper
+        assert_eq!(m.name_table(0, false), Some(1));
+        write_ctrl(&mut m, 0b0000_0010); // vertical: no override
+        assert_eq!(m.name_table(0, false), None);
+    }
+
+    #[test]
+    fn mmc3_register_decode() {
+        let rom = synth_rom(4, 8, 0);
+        let mut m = Mmc3::new(&rom);
+        // $A000 is mirroring, not PRG RAM protect
+        assert_eq!(m.mirroring(), 0); // header says horizontal
+        m.prg_write(0xA000, 0);
+        assert_eq!(m.mirroring(), 1);
+        m.prg_write(0xA000, 1);
+        assert_eq!(m.mirroring(), 0);
+        // $E000 disables/acks IRQ and must not touch the bank registers
+        m.prg_write(0x8000, 6);
+        m.prg_write(0x8001, 4);
+        m.prg_write(0xC000, 1);
+        m.prg_write(0xE001, 0); // enable
+        m.scanline(0);
+        m.scanline(0);
+        assert!(m.irq_active());
+        m.prg_write(0xE000, 0); // disable + ack
+        assert!(!m.irq_active());
+        assert_eq!(m.prg_read(0x8000), 2); // bank config untouched
+    }
+
+    #[test]
     fn mmc3_mirroring_via_ppu_raw() {
         let rom = synth_rom(4, 2, 0);
         let mut m = Mmc3::new(&rom);
-        m.prg_write(0x8000, 0x40 | 0x00); // cmd0, prg swap on? bit6 swap; keep 0
         assert_eq!(m.mirroring(), 0);
+        m.prg_write(0xA000, 0);
+        assert_eq!(m.mirroring(), 1);
+    }
+
+    #[test]
+    fn axrom_32k_banks_and_single_screen() {
+        let rom = synth_rom(7, 8, 0); // 128K = 4 x 32K banks
+        let mut m = Axrom::new(&rom);
+        m.prg_write(0x8000, 2); // 32K bank 2 -> 16K bank 4
+        assert_eq!(m.prg_read(0x8000), 4);
+        m.prg_write(0x8000, 0x10 | 1); // bank 1 + one-screen upper
+        assert_eq!(m.prg_read(0x8000), 2);
+        assert_eq!(m.name_table(0, false), Some(1));
+        m.prg_write(0x8000, 0x01); // bit4 clear -> one-screen lower
+        assert_eq!(m.name_table(0, false), Some(0));
     }
 
     #[test]
@@ -961,14 +1034,5 @@ mod tests {
         m.prg_write(0x8000, 3);
         assert_eq!(m.prg_read(0x8000), 3);
         assert_eq!(m.prg_read(0xC000), 7); // last fixed
-    }
-
-    #[test]
-    fn axrom_single_screen_mirror() {
-        let rom = synth_rom(7, 4, 0);
-        let mut m = Axrom::new(&rom);
-        m.prg_write(0x8000, 0x80 | 1 | 0x08); // 8K unit bank1 + single upper
-        // AxROM uses 8K units: bank 1
-        assert_eq!(m.name_table(0, false), 1);
     }
 }
