@@ -55,6 +55,12 @@ pub struct Ppu {
     pub frame_complete: bool,
 
     nmi_pending: bool,
+    /// Instructions to wait before servicing NMI. The PPU advances in
+    /// whole-instruction chunks here, so an instruction that runs right after
+    /// the vblank edge would otherwise never observe the flag: NMI would be
+    /// taken before it. A couple of instructions of latency lets polling loops
+    /// (`LDA $2002 / BPL`) see the flag at least once per frame.
+    nmi_grace: u8,
     nmi_level_prev: bool,
 
     bg_color: [u8; FB_WIDTH],
@@ -89,6 +95,7 @@ impl Ppu {
             frame: 0,
             frame_complete: false,
             nmi_pending: false,
+            nmi_grace: 0,
             nmi_level_prev: false,
             bg_color: [0; FB_WIDTH],
             sp_color: [0; FB_WIDTH],
@@ -110,6 +117,7 @@ impl Ppu {
         self.line = 0;
         self.frame_complete = false;
         self.nmi_pending = false;
+        self.nmi_grace = 0;
         self.nmi_level_prev = false;
     }
 
@@ -126,15 +134,22 @@ impl Ppu {
         let level = self.vblank() && self.nmi_enable();
         if level && !self.nmi_level_prev {
             self.nmi_pending = true;
+            self.nmi_grace = 2;
         }
         self.nmi_level_prev = level;
     }
 
     /// Consumed by the CPU via Bus::take_nmi.
     pub fn take_nmi(&mut self) -> bool {
-        let b = self.nmi_pending;
+        if !self.nmi_pending {
+            return false;
+        }
+        if self.nmi_grace > 0 {
+            self.nmi_grace -= 1;
+            return false;
+        }
         self.nmi_pending = false;
-        b
+        true
     }
 
     // ---------------------------------------------------------------- regs
@@ -145,7 +160,6 @@ impl Ppu {
                 let r = self.status;
                 self.status &= 0x7F;
                 self.write_flip = false;
-                self.nmi_pending = false;
                 self.update_nmi_edge();
                 r
             }
@@ -586,6 +600,10 @@ mod tests {
             ppu.end_of_scanline();
         }
         assert!(ppu.vblank());
+        // NMI is deferred a couple of instructions so polling loops can
+        // observe the just-set vblank flag.
+        assert!(!ppu.take_nmi());
+        assert!(!ppu.take_nmi());
         assert!(ppu.take_nmi());
         let mut sink = vec![0u32; FB_WIDTH * FB_HEIGHT];
         for _ in 0..22 {

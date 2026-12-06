@@ -31,6 +31,20 @@ pub trait Mapper {
     fn irq_ack(&mut self) {}
     /// Called once per visible scanline (0..239)
     fn scanline(&mut self, _line: u16) {}
+    /// Called once per executed instruction with the CPU cycles it consumed.
+    /// Cycle-based IRQ counters (VRC4) use this.
+    fn cpu_cycle(&mut self, _cycles: u32) {}
+    /// Optional mapper-managed read in the $6000-$7FFF window (e.g. a CHR
+    /// bank register that is written through the PRG-RAM area).
+    fn prg_ram_read(&mut self, _addr: u16) -> Option<u8> {
+        None
+    }
+    /// Optional mapper-managed write in the $6000-$7FFF window. Returning
+    /// true means the write was handled and the console should keep its own
+    /// SRAM untouched.
+    fn prg_ram_write(&mut self, _addr: u16, _val: u8) -> bool {
+        false
+    }
     /// PPU palette-space access, for MMC2/4 latching
     fn palette_access(&mut self, _addr: u16, _read: bool) {}
 }
@@ -141,18 +155,10 @@ impl Mapper for Mmc1 {
             return 0;
         }
         let off = match self.prg_mode() {
-            // 32K switching (low bit of the bank number ignored)
-            0 => {
+            // modes 0/1: 32K switching (low bit of the bank number ignored)
+            0 | 1 => {
                 let bank = (self.prg_bank as usize & 0xFE) * 0x4000;
                 bank + a
-            }
-            // 16K switch at $8000, last 16K fixed at $C000
-            1 => {
-                if a < 0x4000 {
-                    self.prg_bank as usize * 0x4000 + a
-                } else {
-                    prg_len.saturating_sub(0x4000) + (a - 0x4000)
-                }
             }
             // 16K fixed first at $8000, 16K switch at $C000
             2 => {
@@ -162,12 +168,12 @@ impl Mapper for Mmc1 {
                     self.prg_bank as usize * 0x4000 + (a - 0x4000)
                 }
             }
-            // 16K switch at $8000, second-to-last 16K fixed at $C000
+            // 16K switch at $8000, last 16K fixed at $C000 (reset default)
             _ => {
                 if a < 0x4000 {
                     self.prg_bank as usize * 0x4000 + a
                 } else {
-                    prg_len.saturating_sub(0x8000) + (a - 0x4000)
+                    prg_len.saturating_sub(0x4000) + (a - 0x4000)
                 }
             }
         };
@@ -176,10 +182,12 @@ impl Mapper for Mmc1 {
     fn prg_write(&mut self, addr: u16, val: u8) {
         if addr >= 0x8000 {
             if val & 0x80 != 0 {
+                // serial reset: the value is not written, the shift register
+                // is cleared and the PRG bank mode is forced to 3 (last bank
+                // fixed at $C000)
                 self.bit_cnt = 0;
                 self.shift = 0;
-                // reset keeps previous ctrl but forces 2-screen? nesdev: control register reset
-                self.load_register(addr & 0xE000 | 0x8000, self.shift);
+                self.ctrl = (self.ctrl & !0x0C) | 0x0C;
                 return;
             }
             self.shift = (self.shift >> 1) | ((val & 1) << 4);
@@ -513,6 +521,871 @@ impl Mapper for Mmc3 {
     }
 }
 
+// ============================ VRC2 / VRC4 (21, 23) =============================
+//
+// Mapper 23 groups VRC2b + VRC4f (registers selected by A0/A1) and VRC4e
+// (selected by A2/A3). Mapper 21 groups VRC4a (A1/A2) and VRC4c (A6/A7). iNES
+// puts several address styles on one mapper, so the register index ORs the
+// corresponding address bits; the games only use their own style. PRG is 8K
+// banking with the last 8K fixed and the $8000/$C000 slots optionally swapped.
+// CHR is 8 x 1K banks. VRC2's $6000 latch uses the console's PRG-RAM window.
+
+#[derive(Clone, Copy, PartialEq)]
+enum VrcDecode {
+    /// VRC2b/VRC4e/VRC4f (mapper 23): A0|A2 and A1|A3.
+    M23,
+    /// VRC4a/VRC4c (mapper 21): A1|A6 and A2|A7.
+    M21,
+}
+
+pub struct Vrc4 {
+    prg: Vec<u8>,
+    chr: Vec<u8>,
+    /// 8 KiB bank at $8000, or at $C000 when `swap` is set.
+    prg_bank0: u8,
+    /// 8 KiB bank at $A000.
+    prg_bank1: u8,
+    chr_banks: [u16; 8],
+    swap: bool,
+    wram_enable: bool,
+    /// VRC screen mode: 0 vertical, 1 horizontal, 2/3 one-screen.
+    mir: u8,
+    irq_latch: u8,
+    irq_counter: u8,
+    irq_enable: bool,
+    irq_after_ack: bool,
+    irq_mode_cycle: bool,
+    irq_pending: bool,
+    prescaler: i16,
+    decode: VrcDecode,
+}
+
+impl Vrc4 {
+    pub fn new(rom: &Rom) -> Self {
+        Vrc4 {
+            prg: rom.prg.clone(),
+            chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
+            prg_bank0: 0,
+            prg_bank1: 0,
+            chr_banks: [0; 8],
+            swap: false,
+            // VRC2b has no WRAM control and keeps its latch always readable,
+            // so start enabled; VRC4 games clear this bit when they boot.
+            wram_enable: true,
+            mir: if rom.info.mirroring_vertical { 0 } else { 1 },
+            irq_latch: 0,
+            irq_counter: 0,
+            irq_enable: false,
+            irq_after_ack: false,
+            irq_mode_cycle: false,
+            irq_pending: false,
+            prescaler: 341,
+            decode: if rom.info.mapper == 21 { VrcDecode::M21 } else { VrcDecode::M23 },
+        }
+    }
+
+    fn clock_irq(&mut self) {
+        if self.irq_counter == 0xFF {
+            self.irq_counter = self.irq_latch;
+            self.irq_pending = true;
+        } else {
+            self.irq_counter = self.irq_counter.wrapping_add(1);
+        }
+    }
+}
+
+impl Mapper for Vrc4 {
+    fn prg_read(&mut self, addr: u16) -> u8 {
+        let n = (self.prg.len() / 0x2000).max(1);
+        let a = (addr - 0x8000) as usize;
+        let slot = a / 0x2000;
+        let off = a % 0x2000;
+        let second_last = n.saturating_sub(2);
+        let bank = match slot {
+            0 => {
+                if self.swap {
+                    second_last
+                } else {
+                    self.prg_bank0 as usize
+                }
+            }
+            1 => self.prg_bank1 as usize,
+            2 => {
+                if self.swap {
+                    self.prg_bank0 as usize
+                } else {
+                    second_last
+                }
+            }
+            _ => n - 1,
+        };
+        self.prg[(bank % n) * 0x2000 + off]
+    }
+    fn prg_write(&mut self, addr: u16, val: u8) {
+        if addr < 0x8000 {
+            return;
+        }
+        let group = (addr >> 12) & 0xF;
+        let (a0, a1) = match self.decode {
+            // VRC2b/VRC4f (A0,A1) + VRC4e (A2,A3)
+            VrcDecode::M23 => (
+                (addr & 1) | ((addr >> 2) & 1),
+                ((addr >> 1) & 1) | ((addr >> 3) & 1),
+            ),
+            // VRC4a (A1,A2) + VRC4c (A6,A7)
+            VrcDecode::M21 => (
+                ((addr >> 1) & 1) | ((addr >> 6) & 1),
+                ((addr >> 2) & 1) | ((addr >> 7) & 1),
+            ),
+        };
+        let idx = (a1 << 1) | a0;
+        match group {
+            0x8 => self.prg_bank0 = val & 0x1F,
+            0x9 => match idx {
+                0 | 1 => self.mir = val & 3,
+                2 => {
+                    self.swap = val & 0x02 != 0;
+                    self.wram_enable = val & 0x01 != 0;
+                }
+                _ => {}
+            },
+            0xA => self.prg_bank1 = val & 0x1F,
+            0xB..=0xE => {
+                let reg = ((group - 0xB) * 2 + (idx >> 1)) as usize;
+                let cur = self.chr_banks[reg];
+                self.chr_banks[reg] = if idx & 1 == 1 {
+                    (cur & 0x00F) | (((val as u16) & 0x1F) << 4)
+                } else {
+                    (cur & 0x1F0) | ((val as u16) & 0x0F)
+                };
+            }
+            0xF => match idx {
+                0 => self.irq_latch = (self.irq_latch & 0xF0) | (val & 0x0F),
+                1 => self.irq_latch = (self.irq_latch & 0x0F) | ((val & 0x0F) << 4),
+                2 => {
+                    self.irq_pending = false;
+                    self.prescaler = 341;
+                    self.irq_after_ack = val & 0x01 != 0;
+                    self.irq_enable = val & 0x02 != 0;
+                    self.irq_mode_cycle = val & 0x04 != 0;
+                    if self.irq_enable {
+                        self.irq_counter = self.irq_latch;
+                    }
+                }
+                _ => {
+                    self.irq_pending = false;
+                    self.irq_enable = self.irq_after_ack;
+                }
+            },
+            _ => {}
+        }
+    }
+    fn chr_read(&mut self, addr: u16) -> u8 {
+        let a = (addr & 0x1FFF) as usize;
+        if self.chr.len() <= 8192 {
+            return self.chr[a % self.chr.len().max(1)];
+        }
+        let reg = a / 0x400;
+        let off = a % 0x400;
+        let n = (self.chr.len() / 0x400).max(1);
+        let bank = (self.chr_banks[reg] as usize) % n;
+        self.chr[bank * 0x400 + off]
+    }
+    fn chr_write(&mut self, addr: u16, val: u8) {
+        if self.chr.len() <= 8192 {
+            let n = self.chr.len().max(1);
+            self.chr[(addr & 0x1FFF) as usize % n] = val;
+        }
+    }
+    fn mirroring(&self) -> u8 {
+        match self.mir {
+            0 => 1, // vertical
+            1 => 0, // horizontal
+            _ => 2, // one-screen: handled by name_table
+        }
+    }
+    fn name_table(&self, _raw: u8, _x_right: bool) -> Option<u8> {
+        match self.mir {
+            2 => Some(0),
+            3 => Some(1),
+            _ => None,
+        }
+    }
+    fn sram_enabled(&self) -> bool {
+        self.wram_enable
+    }
+    fn irq_active(&self) -> bool {
+        self.irq_pending
+    }
+    fn irq_ack(&mut self) {
+        self.irq_pending = false;
+    }
+    fn cpu_cycle(&mut self, cycles: u32) {
+        if !self.irq_enable {
+            return;
+        }
+        for _ in 0..cycles {
+            if self.irq_mode_cycle {
+                self.clock_irq();
+            } else {
+                self.prescaler -= 3;
+                if self.prescaler <= 0 {
+                    self.prescaler += 341;
+                    self.clock_irq();
+                }
+            }
+        }
+    }
+}
+
+// ============================ VRC3 (73) =============================
+
+/// VRC3 (Salamander): 16K switchable PRG at $8000 with the last 16K fixed,
+/// fixed 8K CHR RAM, and a 16-bit CPU-cycle IRQ counter.
+pub struct Vrc3 {
+    prg: Vec<u8>,
+    chr: Vec<u8>,
+    prg_bank: u8,
+    mir: u8,
+    irq_latch: u16,
+    irq_counter: u16,
+    irq_enable: bool,
+    irq_after_ack: bool,
+    irq_mode8: bool,
+    irq_pending: bool,
+}
+
+impl Vrc3 {
+    pub fn new(rom: &Rom) -> Self {
+        Vrc3 {
+            prg: rom.prg.clone(),
+            chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
+            prg_bank: 0,
+            mir: if rom.info.mirroring_vertical { 1 } else { 0 },
+            irq_latch: 0,
+            irq_counter: 0,
+            irq_enable: false,
+            irq_after_ack: false,
+            irq_mode8: false,
+            irq_pending: false,
+        }
+    }
+}
+
+impl Mapper for Vrc3 {
+    fn prg_read(&mut self, addr: u16) -> u8 {
+        let n = (self.prg.len() / 0x4000).max(1);
+        let a = (addr - 0x8000) as usize;
+        let bank = if a < 0x4000 {
+            (self.prg_bank as usize) % n
+        } else {
+            n - 1
+        };
+        self.prg[bank * 0x4000 + (a % 0x4000)]
+    }
+    fn prg_write(&mut self, addr: u16, val: u8) {
+        match addr {
+            0x8000..=0x8FFF => self.irq_latch = (self.irq_latch & 0xFFF0) | (val as u16 & 0x0F),
+            0x9000..=0x9FFF => {
+                self.irq_latch = (self.irq_latch & 0xFF0F) | ((val as u16 & 0x0F) << 4)
+            }
+            0xA000..=0xAFFF => {
+                self.irq_latch = (self.irq_latch & 0xF0FF) | ((val as u16 & 0x0F) << 8)
+            }
+            0xB000..=0xBFFF => {
+                self.irq_latch = (self.irq_latch & 0x0FFF) | ((val as u16 & 0x0F) << 12)
+            }
+            0xC000..=0xCFFF => {
+                self.irq_pending = false;
+                self.irq_after_ack = val & 0x01 != 0;
+                self.irq_enable = val & 0x02 != 0;
+                self.irq_mode8 = val & 0x04 != 0;
+                if self.irq_enable {
+                    // control writes always reload all 16 bits
+                    self.irq_counter = self.irq_latch;
+                }
+            }
+            0xD000..=0xDFFF => {
+                self.irq_pending = false;
+                self.irq_enable = self.irq_after_ack;
+            }
+            0xF000..=0xFFFF => self.prg_bank = val & 0x07,
+            _ => {}
+        }
+    }
+    fn chr_read(&mut self, addr: u16) -> u8 {
+        self.chr[(addr & 0x1FFF) as usize % self.chr.len().max(1)]
+    }
+    fn chr_write(&mut self, addr: u16, val: u8) {
+        if self.chr.len() <= 8192 {
+            let n = self.chr.len().max(1);
+            self.chr[(addr & 0x1FFF) as usize % n] = val;
+        }
+    }
+    fn mirroring(&self) -> u8 {
+        self.mir
+    }
+    fn irq_active(&self) -> bool {
+        self.irq_pending
+    }
+    fn irq_ack(&mut self) {
+        self.irq_pending = false;
+    }
+    fn cpu_cycle(&mut self, cycles: u32) {
+        if !self.irq_enable {
+            return;
+        }
+        for _ in 0..cycles {
+            if self.irq_mode8 {
+                let lo = (self.irq_counter as u8).wrapping_add(1);
+                if lo == 0 {
+                    let keep = self.irq_counter & 0xFF00;
+                    self.irq_counter = keep | (self.irq_latch & 0x00FF);
+                    self.irq_pending = true;
+                } else {
+                    self.irq_counter = (self.irq_counter & 0xFF00) | lo as u16;
+                }
+            } else {
+                let (next, overflow) = self.irq_counter.overflowing_add(1);
+                if overflow {
+                    self.irq_counter = self.irq_latch;
+                    self.irq_pending = true;
+                } else {
+                    self.irq_counter = next;
+                }
+            }
+        }
+    }
+}
+
+// ============================ J87 (87) =============================
+
+/// J87: fixed 16K/32K PRG and an 8K CHR ROM bank selected through the
+/// $6000-$7FFF window (bits 0 and 1).
+pub struct J87 {
+    prg: Vec<u8>,
+    chr: Vec<u8>,
+    chr_bank: u8,
+    mir: u8,
+}
+
+impl J87 {
+    pub fn new(rom: &Rom) -> Self {
+        J87 {
+            prg: rom.prg.clone(),
+            chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
+            chr_bank: 0,
+            mir: if rom.info.mirroring_vertical { 1 } else { 0 },
+        }
+    }
+}
+
+impl Mapper for J87 {
+    fn prg_read(&mut self, addr: u16) -> u8 {
+        let a = (addr - 0x8000) as usize;
+        self.prg[a % self.prg.len().max(1)]
+    }
+    fn prg_write(&mut self, _addr: u16, _val: u8) {}
+    fn prg_ram_write(&mut self, addr: u16, val: u8) -> bool {
+        if (0x6000..=0x7FFF).contains(&addr) {
+            self.chr_bank = val & 0x03;
+            return true;
+        }
+        false
+    }
+    fn chr_read(&mut self, addr: u16) -> u8 {
+        let a = (addr & 0x1FFF) as usize;
+        if self.chr.len() <= 8192 {
+            return self.chr[a % self.chr.len().max(1)];
+        }
+        let n = (self.chr.len() / 0x2000).max(1);
+        let bank = (self.chr_bank as usize) % n;
+        self.chr[(bank * 0x2000 + a) % self.chr.len()]
+    }
+    fn chr_write(&mut self, addr: u16, val: u8) {
+        if self.chr.len() <= 8192 {
+            let n = self.chr.len().max(1);
+            self.chr[(addr & 0x1FFF) as usize % n] = val;
+        }
+    }
+    fn mirroring(&self) -> u8 {
+        self.mir
+    }
+    fn sram_enabled(&self) -> bool {
+        false
+    }
+}
+
+// ============================ RAMBO-1 (64) =============================
+
+/// Tengen RAMBO-1: MMC3-like 8K PRG banking with three switchable slots and
+/// an 8K fixed last slot, 1K/2K CHR modes, and an IRQ counter that supports
+/// scanline and CPU-cycle modes.
+pub struct Rambo1 {
+    prg: Vec<u8>,
+    chr: Vec<u8>,
+    regs: [u8; 16],
+    cmd: u8,
+    /// 0 horizontal, 1 vertical.
+    mir: u8,
+    irq_latch: u8,
+    irq_counter: u8,
+    irq_enable: bool,
+    irq_pending: bool,
+    irq_mode_cycle: bool,
+    irq_reload: bool,
+    cycle_acc: u32,
+}
+
+impl Rambo1 {
+    pub fn new(rom: &Rom) -> Self {
+        Rambo1 {
+            prg: rom.prg.clone(),
+            chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
+            regs: [0; 16],
+            cmd: 0,
+            mir: if rom.info.mirroring_vertical { 1 } else { 0 },
+            irq_latch: 0,
+            irq_counter: 0,
+            irq_enable: false,
+            irq_pending: false,
+            irq_mode_cycle: false,
+            irq_reload: false,
+            cycle_acc: 0,
+        }
+    }
+
+    fn clock_irq(&mut self) {
+        if self.irq_reload {
+            self.irq_counter = self.irq_latch;
+            if self.irq_latch != 0 {
+                self.irq_counter |= 1;
+            }
+            self.irq_reload = false;
+        } else if self.irq_counter == 0 {
+            self.irq_counter = self.irq_latch;
+        } else {
+            self.irq_counter -= 1;
+        }
+        if self.irq_counter == 0 && self.irq_enable {
+            self.irq_pending = true;
+        }
+    }
+}
+
+impl Mapper for Rambo1 {
+    fn prg_read(&mut self, addr: u16) -> u8 {
+        let n = (self.prg.len() / 0x2000).max(1);
+        let a = (addr - 0x8000) as usize;
+        let slot = a / 0x2000;
+        let off = a % 0x2000;
+        let mode = self.cmd & 0x40 != 0;
+        let r6 = self.regs[6] as usize;
+        let r7 = self.regs[7] as usize;
+        let rf = self.regs[15] as usize;
+        let bank = match slot {
+            0 => {
+                if mode {
+                    rf
+                } else {
+                    r6
+                }
+            }
+            1 => r7,
+            2 => {
+                if mode {
+                    r6
+                } else {
+                    rf
+                }
+            }
+            _ => n - 1,
+        };
+        self.prg[(bank % n) * 0x2000 + off]
+    }
+    fn prg_write(&mut self, addr: u16, val: u8) {
+        match (addr >> 12) & 0xF {
+            0x8 | 0x9 => {
+                if addr & 1 == 0 {
+                    self.cmd = val;
+                } else {
+                    self.regs[(self.cmd & 0x0F) as usize] = val;
+                }
+            }
+            0xA | 0xB => {
+                if addr & 1 == 0 {
+                    self.mir = val & 1;
+                }
+            }
+            0xC | 0xD => {
+                if addr & 1 == 0 {
+                    self.irq_latch = val;
+                } else {
+                    self.irq_mode_cycle = val & 1 != 0;
+                    self.irq_counter = 0;
+                    self.irq_reload = true;
+                    self.cycle_acc = 0;
+                }
+            }
+            0xE | 0xF => {
+                if addr & 1 == 0 {
+                    self.irq_enable = false;
+                    self.irq_pending = false;
+                } else {
+                    self.irq_enable = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    fn chr_read(&mut self, addr: u16) -> u8 {
+        let a = (addr & 0x1FFF) as usize;
+        if self.chr.len() <= 8192 {
+            return self.chr[a % self.chr.len().max(1)];
+        }
+        let slot = a / 0x400;
+        let off = a % 0x400;
+        let k = self.cmd & 0x20 != 0; // full 1K CHR mode
+        let inv = self.cmd & 0x80 != 0; // CHR A12 inversion
+        let r = |i: usize| self.regs[i] as usize;
+        let bank = if !inv {
+            match slot {
+                0 => r(0),
+                1 => {
+                    if k {
+                        r(8)
+                    } else {
+                        r(0) | 1
+                    }
+                }
+                2 => r(1),
+                3 => {
+                    if k {
+                        r(9)
+                    } else {
+                        r(1) | 1
+                    }
+                }
+                4 => r(2),
+                5 => r(3),
+                6 => r(4),
+                _ => r(5),
+            }
+        } else {
+            match slot {
+                0 => r(2),
+                1 => r(3),
+                2 => r(4),
+                3 => r(5),
+                4 => r(0),
+                5 => {
+                    if k {
+                        r(8)
+                    } else {
+                        r(0) | 1
+                    }
+                }
+                6 => r(1),
+                _ => {
+                    if k {
+                        r(9)
+                    } else {
+                        r(1) | 1
+                    }
+                }
+            }
+        };
+        let n = (self.chr.len() / 0x400).max(1);
+        self.chr[(bank % n) * 0x400 + off]
+    }
+    fn chr_write(&mut self, addr: u16, val: u8) {
+        if self.chr.len() <= 8192 {
+            let n = self.chr.len().max(1);
+            self.chr[(addr & 0x1FFF) as usize % n] = val;
+        }
+    }
+    fn mirroring(&self) -> u8 {
+        self.mir
+    }
+    fn sram_enabled(&self) -> bool {
+        false
+    }
+    fn irq_active(&self) -> bool {
+        self.irq_pending
+    }
+    fn irq_ack(&mut self) {
+        self.irq_pending = false;
+    }
+    fn scanline(&mut self, _line: u16) {
+        if !self.irq_mode_cycle {
+            self.clock_irq();
+        }
+    }
+    fn cpu_cycle(&mut self, cycles: u32) {
+        if !self.irq_mode_cycle {
+            return;
+        }
+        self.cycle_acc += cycles;
+        let clocks = self.cycle_acc / 4;
+        self.cycle_acc %= 4;
+        for _ in 0..clocks {
+            self.clock_irq();
+        }
+    }
+}
+
+// ============================ Sunsoft-3 (67) =============================
+
+/// Sunsoft-3: 16K switchable PRG at $8000 with the last bank fixed, four 2K
+/// CHR slots, and a down-counting CPU-cycle IRQ.
+pub struct Sunsoft3 {
+    prg: Vec<u8>,
+    chr: Vec<u8>,
+    prg_bank: u8,
+    chr_banks: [u8; 4],
+    /// 0 vertical, 1 horizontal, 2/3 one-screen.
+    mir: u8,
+    irq_counter: u16,
+    irq_counting: bool,
+    irq_high_toggle: bool,
+    irq_pending: bool,
+}
+
+impl Sunsoft3 {
+    pub fn new(rom: &Rom) -> Self {
+        Sunsoft3 {
+            prg: rom.prg.clone(),
+            chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
+            prg_bank: 0,
+            chr_banks: [0; 4],
+            // mapper 67 uses 0=vertical, 1=horizontal
+            mir: if rom.info.mirroring_vertical { 0 } else { 1 },
+            irq_counter: 0,
+            irq_counting: false,
+            irq_high_toggle: false,
+            irq_pending: false,
+        }
+    }
+}
+
+impl Mapper for Sunsoft3 {
+    fn prg_read(&mut self, addr: u16) -> u8 {
+        let n = (self.prg.len() / 0x4000).max(1);
+        let a = (addr - 0x8000) as usize;
+        let bank = if a < 0x4000 {
+            (self.prg_bank as usize) % n
+        } else {
+            n - 1
+        };
+        self.prg[bank * 0x4000 + (a % 0x4000)]
+    }
+    fn prg_write(&mut self, addr: u16, val: u8) {
+        match addr & 0xF800 {
+            0x8000 => self.irq_pending = false, // acknowledge
+            0x8800 => self.chr_banks[0] = val,
+            0x9800 => self.chr_banks[1] = val,
+            0xA800 => self.chr_banks[2] = val,
+            0xB800 => self.chr_banks[3] = val,
+            0xC800 => {
+                if !self.irq_high_toggle {
+                    // first write: high byte
+                    self.irq_counter = (self.irq_counter & 0x00FF) | ((val as u16) << 8);
+                    self.irq_high_toggle = true;
+                } else {
+                    // second write: low byte
+                    self.irq_counter = (self.irq_counter & 0xFF00) | val as u16;
+                    self.irq_high_toggle = false;
+                }
+            }
+            0xD800 => {
+                self.irq_counting = val & 0x10 != 0;
+                self.irq_high_toggle = false;
+            }
+            0xE800 => self.mir = val & 3,
+            0xF800 => self.prg_bank = val & 0x0F,
+            _ => {}
+        }
+    }
+    fn chr_read(&mut self, addr: u16) -> u8 {
+        let a = (addr & 0x1FFF) as usize;
+        let n = (self.chr.len() / 0x800).max(1);
+        let bank = (self.chr_banks[a / 0x800] as usize) % n;
+        self.chr[bank * 0x800 + (a % 0x800)]
+    }
+    fn chr_write(&mut self, addr: u16, val: u8) {
+        if self.chr.len() <= 8192 {
+            let n = self.chr.len().max(1);
+            self.chr[(addr & 0x1FFF) as usize % n] = val;
+        }
+    }
+    fn mirroring(&self) -> u8 {
+        match self.mir {
+            0 => 1, // vertical
+            1 => 0, // horizontal
+            _ => 2, // one-screen
+        }
+    }
+    fn name_table(&self, _raw: u8, _x_right: bool) -> Option<u8> {
+        match self.mir {
+            2 => Some(0),
+            3 => Some(1),
+            _ => None,
+        }
+    }
+    fn irq_active(&self) -> bool {
+        self.irq_pending
+    }
+    fn irq_ack(&mut self) {
+        self.irq_pending = false;
+    }
+    fn cpu_cycle(&mut self, cycles: u32) {
+        if !self.irq_counting {
+            return;
+        }
+        for _ in 0..cycles {
+            if self.irq_counter == 0 {
+                self.irq_counter = 0xFFFF;
+                self.irq_pending = true;
+                self.irq_counting = false;
+                break;
+            }
+            self.irq_counter -= 1;
+        }
+    }
+}
+
+// ============================ Sunsoft FME-7 (69) =============================
+
+/// Sunsoft FME-7 / 5A / 5B: command+parameter register pair, 8K PRG and 1K
+/// CHR banking, switchable mirroring, and a 16-bit down-counting cycle IRQ.
+pub struct Fme7 {
+    prg: Vec<u8>,
+    chr: Vec<u8>,
+    cmd: u8,
+    /// Registers $8-$B: $6000 window, $8000, $A000, $C000.
+    prg_banks: [u8; 4],
+    chr_banks: [u8; 8],
+    /// 0 horizontal, 1 vertical, 2/3 one-screen.
+    mir: u8,
+    irq_control: u8,
+    irq_counter: u16,
+    irq_pending: bool,
+}
+
+impl Fme7 {
+    pub fn new(rom: &Rom) -> Self {
+        Fme7 {
+            prg: rom.prg.clone(),
+            chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
+            cmd: 0,
+            prg_banks: [0; 4],
+            chr_banks: [0; 8],
+            mir: if rom.info.mirroring_vertical { 1 } else { 0 },
+            irq_control: 0,
+            irq_counter: 0,
+            irq_pending: false,
+        }
+    }
+}
+
+impl Mapper for Fme7 {
+    fn prg_read(&mut self, addr: u16) -> u8 {
+        let n = (self.prg.len() / 0x2000).max(1);
+        let a = (addr - 0x8000) as usize;
+        let bank = match a / 0x2000 {
+            0 => self.prg_banks[1] as usize,
+            1 => self.prg_banks[2] as usize,
+            2 => self.prg_banks[3] as usize,
+            _ => n - 1,
+        };
+        self.prg[(bank % n) * 0x2000 + (a % 0x2000)]
+    }
+    fn prg_write(&mut self, addr: u16, val: u8) {
+        match addr & 0xE000 {
+            0x8000 => self.cmd = val & 0x0F,
+            0xA000 => match self.cmd {
+                0x0..=0x7 => self.chr_banks[self.cmd as usize] = val,
+                0x8 => self.prg_banks[0] = val,
+                0x9 => self.prg_banks[1] = val,
+                0xA => self.prg_banks[2] = val,
+                0xB => self.prg_banks[3] = val,
+                0xC => self.mir = val & 3,
+                0xD => {
+                    self.irq_control = val;
+                    self.irq_pending = false; // any write acks
+                }
+                0xE => self.irq_counter = (self.irq_counter & 0xFF00) | val as u16,
+                0xF => self.irq_counter = (self.irq_counter & 0x00FF) | ((val as u16) << 8),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    fn chr_read(&mut self, addr: u16) -> u8 {
+        let a = (addr & 0x1FFF) as usize;
+        if self.chr.len() <= 8192 {
+            return self.chr[a % self.chr.len().max(1)];
+        }
+        let n = (self.chr.len() / 0x400).max(1);
+        let bank = (self.chr_banks[a / 0x400] as usize) % n;
+        self.chr[bank * 0x400 + (a % 0x400)]
+    }
+    fn chr_write(&mut self, addr: u16, val: u8) {
+        if self.chr.len() <= 8192 {
+            let n = self.chr.len().max(1);
+            self.chr[(addr & 0x1FFF) as usize % n] = val;
+        }
+    }
+    fn mirroring(&self) -> u8 {
+        match self.mir {
+            0 => 0, // horizontal
+            1 => 1, // vertical
+            _ => 2, // one-screen
+        }
+    }
+    fn name_table(&self, _raw: u8, _x_right: bool) -> Option<u8> {
+        match self.mir {
+            2 => Some(0),
+            3 => Some(1),
+            _ => None,
+        }
+    }
+    fn sram_enabled(&self) -> bool {
+        self.prg_banks[0] & 0x80 != 0
+    }
+    fn prg_ram_read(&mut self, addr: u16) -> Option<u8> {
+        // When the $6000 slot is mapped to ROM, expose that PRG bank.
+        if self.prg_banks[0] & 0x40 == 0 {
+            let n = (self.prg.len() / 0x2000).max(1);
+            let bank = (self.prg_banks[0] as usize & 0x3F) % n;
+            Some(self.prg[bank * 0x2000 + (addr - 0x6000) as usize])
+        } else {
+            None
+        }
+    }
+    fn irq_active(&self) -> bool {
+        self.irq_pending
+    }
+    fn irq_ack(&mut self) {
+        self.irq_pending = false;
+    }
+    fn cpu_cycle(&mut self, cycles: u32) {
+        if self.irq_control & 0x80 == 0 {
+            return;
+        }
+        for _ in 0..cycles {
+            if self.irq_counter == 0 {
+                self.irq_counter = 0xFFFF;
+                if self.irq_control & 0x01 != 0 {
+                    self.irq_pending = true;
+                }
+            } else {
+                self.irq_counter -= 1;
+            }
+        }
+    }
+}
+
 // ============================ AxROM (7) =============================
 
 pub struct Axrom {
@@ -762,7 +1635,7 @@ impl Mn3065 {
             chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
             prg_bank: 0,
             chr_bank: 0,
-            mir: 0,
+            mir: if rom.info.mirroring_vertical { 1 } else { 0 },
         }
     }
 }
@@ -770,18 +1643,15 @@ impl Mn3065 {
 impl Mapper for Mn3065 {
     fn prg_read(&mut self, addr: u16) -> u8 {
         let a = (addr - 0x8000) as usize;
-        if a < 0x4000 {
-            let n = self.prg.len() / 0x4000;
-            self.prg[(self.prg_bank as usize % n.max(1)) * 0x4000 + a]
-        } else {
-            self.prg[(self.prg.len() - 0x4000) + (a - 0x4000)]
-        }
+        let banks = (self.prg.len() / 0x8000).max(1);
+        let bank = (self.prg_bank as usize) % banks;
+        self.prg[bank * 0x8000 + a]
     }
     fn prg_write(&mut self, addr: u16, val: u8) {
         if addr >= 0x8000 {
-            self.prg_bank = val & 0x1F;
-            self.chr_bank = (val >> 5) & 0x01;
-            self.mir = if val & 0x80 != 0 { 0 } else { 1 };
+            // GNROM/MHROM: bits 0-1 CHR bank, bits 4-5 PRG (32K) bank
+            self.chr_bank = val & 0x03;
+            self.prg_bank = (val >> 4) & 0x03;
         }
     }
     fn chr_read(&mut self, addr: u16) -> u8 {
@@ -789,7 +1659,7 @@ impl Mapper for Mn3065 {
         if self.chr.len() == 8192 {
             self.chr[a]
         } else {
-            let n = self.chr.len() / 0x2000;
+            let n = (self.chr.len() / 0x2000).max(1);
             self.chr[(self.chr_bank as usize % n) * 0x2000 + a]
         }
     }
@@ -815,10 +1685,17 @@ pub fn create(rom: &Rom) -> Result<Box<dyn Mapper>, String> {
         7 => Box::new(Axrom::new(rom)),
         9 => Box::new(Mmc2::new(rom)),
         11 => Box::new(ColorDreams::new(rom)),
+        21 => Box::new(Vrc4::new(rom)),
+        23 => Box::new(Vrc4::new(rom)),
+        64 => Box::new(Rambo1::new(rom)),
         66 => Box::new(Mn3065::new(rom)),
+        67 => Box::new(Sunsoft3::new(rom)),
+        69 => Box::new(Fme7::new(rom)),
+        73 => Box::new(Vrc3::new(rom)),
+        87 => Box::new(J87::new(rom)),
         other => {
             return Err(format!(
-                "暂不支持 Mapper {}（本模拟器支持 0/1/2/3/4/7/9/11/66）",
+                "暂不支持 Mapper {}（本模拟器支持 0/1/2/3/4/7/9/11/21/23/64/66/67/69/73/87）",
                 other
             ))
         }
@@ -940,7 +1817,24 @@ mod tests {
             m.prg_write(0xE000, (1 >> i) & 1); // bank 1
         }
         assert_eq!(m.prg_read(0x8000), 1); // low slot switches
-        assert_eq!(m.prg_read(0xC000), 2); // second-to-last bank is fixed
+        assert_eq!(m.prg_read(0xC000), 3); // last bank is fixed
+    }
+
+    #[test]
+    fn mmc1_modes_zero_and_one_switch_32k() {
+        let rom = synth_rom(1, 4, 0); // 64K PRG = 4 x 16K banks
+        let mut m = Mmc1::new(&rom);
+        for mode in [0u8, 1u8] {
+            let ctrl = (mode << 2) | 0b11; // PRG mode + horizontal mirroring
+            for i in 0..5 {
+                m.prg_write(0x8000, (ctrl >> i) & 1);
+            }
+            for i in 0..5 {
+                m.prg_write(0xE000, (2 >> i) & 1); // bank 2 -> even 32K bank
+            }
+            assert_eq!(m.prg_read(0x8000), 2, "mode {}", mode);
+            assert_eq!(m.prg_read(0xC000), 3, "mode {}", mode);
+        }
     }
 
     #[test]
@@ -1020,6 +1914,16 @@ mod tests {
     }
 
     #[test]
+    fn mapper66_32k_prg_and_8k_chr_banks() {
+        let rom = synth_rom(66, 4, 4); // 64K PRG (2 x 32K), 32K CHR (4 x 8K)
+        let mut m = Mn3065::new(&rom);
+        m.prg_write(0x8000, 0x10 | 0x02); // PRG bank 1, CHR bank 2
+        assert_eq!(m.prg_read(0x8000), 2); // 32K bank 1 -> 16K bank 2
+        assert_eq!(m.prg_read(0xC000), 3);
+        assert_eq!(m.chr_read(0x0000), 64 + 2);
+    }
+
+    #[test]
     fn cnrom_chr_switch() {
         let rom = synth_rom(3, 2, 4);
         let mut m = Cnrom::new(&rom);
@@ -1034,5 +1938,187 @@ mod tests {
         m.prg_write(0x8000, 3);
         assert_eq!(m.prg_read(0x8000), 3);
         assert_eq!(m.prg_read(0xC000), 7); // last fixed
+    }
+
+    #[test]
+    fn vrc4_prg_and_chr_banks() {
+        let rom = synth_rom(23, 8, 8); // 128K PRG, 64K CHR
+        let mut m = Vrc4::new(&rom);
+        m.prg_write(0x8000, 5); // 8K bank 5 -> 16K synth bank 2
+        assert_eq!(m.prg_read(0x8000), 2);
+        m.prg_write(0xA000, 3); // 8K bank 3 -> 16K synth bank 1
+        assert_eq!(m.prg_read(0xA000), 1);
+        assert_eq!(m.prg_read(0xE000), 7); // last 8K fixed
+        // VRC4e style CHR select (A2/A3): $B002 low, $B00C high
+        m.prg_write(0xB002, 3);
+        assert_eq!(m.chr_read(0x0400), 64); // 1K bank 3 -> 8K bank 0
+        m.prg_write(0xB00C, 1);
+        assert_eq!(m.chr_read(0x0400), 64 + 2); // bank 19 -> 8K bank 2
+    }
+
+    #[test]
+    fn vrc4_swap_and_mirroring() {
+        let rom = synth_rom(23, 8, 0);
+        let mut m = Vrc4::new(&rom);
+        m.prg_write(0x9000, 1); // horizontal
+        assert_eq!(m.mirroring(), 0);
+        m.prg_write(0x9000, 0); // vertical
+        assert_eq!(m.mirroring(), 1);
+        m.prg_write(0x9000, 2); // one-screen lower
+        assert_eq!(m.mirroring(), 2);
+        assert_eq!(m.name_table(0, false), Some(0));
+        m.prg_write(0x9000, 3);
+        assert_eq!(m.name_table(0, false), Some(1));
+        // VRC4e writes the swap/WRAM control at $9008
+        m.prg_write(0x8000, 5);
+        assert_eq!(m.prg_read(0x8000), 2);
+        m.prg_write(0x9008, 0x02); // swap $8000 and $C000
+        assert_eq!(m.prg_read(0x8000), 7);
+        assert_eq!(m.prg_read(0xC000), 2);
+    }
+
+    #[test]
+    fn vrc4_irq_counts_cpu_cycles() {
+        let rom = synth_rom(23, 8, 0);
+        let mut m = Vrc4::new(&rom);
+        assert!(!m.irq_active());
+        m.prg_write(0xF000, 0x0C); // latch low
+        m.prg_write(0xF004, 0x0F); // latch high (VRC4e)
+        m.prg_write(0xF008, 0x06); // enable + cycle mode
+        m.cpu_cycle(4); // FC -> FD -> FE -> FF -> reload + IRQ
+        assert!(m.irq_active());
+        m.prg_write(0xF00C, 0x00); // acknowledge
+        assert!(!m.irq_active());
+    }
+
+    #[test]
+    fn vrc4_mapper21_register_decode() {
+        let rom = synth_rom(21, 16, 8); // 256K PRG, 64K CHR
+        let mut m = Vrc4::new(&rom);
+        m.prg_write(0x9002, 1); // VRC4a mirroring at $9002
+        assert_eq!(m.mirroring(), 0); // horizontal
+        m.prg_write(0xB002, 1); // CHR0 high at $B002
+        assert_eq!(m.chr_read(0x0000), 64 + 2); // bank 16 -> 8K bank 2
+        m.prg_write(0x8000, 5);
+        assert_eq!(m.prg_read(0x8000), 2); // 8K bank 5 -> 16K bank 2
+        m.prg_write(0x9004, 0x02); // VRC4a swap at $9004
+        assert_eq!(m.prg_read(0x8000), 15); // fixed second-to-last 8K
+        assert_eq!(m.prg_read(0xC000), 2); // switched bank now at $C000
+    }
+
+    #[test]
+    fn vrc3_prg_and_16bit_irq() {
+        let rom = synth_rom(73, 8, 0); // 128K PRG, CHR RAM
+        let mut m = Vrc3::new(&rom);
+        m.prg_write(0xF000, 3);
+        assert_eq!(m.prg_read(0x8000), 3);
+        assert_eq!(m.prg_read(0xC000), 7); // last 16K fixed
+        m.prg_write(0x8000, 0x0E); // latch = $FFFE
+        m.prg_write(0x9000, 0x0F);
+        m.prg_write(0xA000, 0x0F);
+        m.prg_write(0xB000, 0x0F);
+        m.prg_write(0xC000, 0x02); // enable, 16-bit mode
+        m.cpu_cycle(2); // FFFE -> FFFF -> overflow + IRQ
+        assert!(m.irq_active());
+        m.prg_write(0xD000, 0x00); // acknowledge
+        assert!(!m.irq_active());
+    }
+
+    #[test]
+    fn j87_chr_bank_selected_through_6000() {
+        let rom = synth_rom(87, 2, 4); // 32K PRG, 32K CHR
+        let mut m = J87::new(&rom);
+        assert_eq!(m.chr_read(0x0000), 64);
+        m.prg_ram_write(0x6000, 2);
+        assert_eq!(m.chr_read(0x0000), 64 + 2);
+        m.prg_ram_write(0x6000, 3);
+        assert_eq!(m.chr_read(0x1FFF), 64 + 3);
+        assert_eq!(m.prg_read(0x8000), 0);
+        assert_eq!(m.prg_read(0xC000), 1);
+    }
+
+    #[test]
+    fn rambo1_prg_modes_and_irq() {
+        let rom = synth_rom(64, 8, 8); // 128K = 16 x 8K PRG, 64K CHR
+        let mut m = Rambo1::new(&rom);
+        m.prg_write(0x8000, 0x06); // select R6, mode 0
+        m.prg_write(0x8001, 5);
+        assert_eq!(m.prg_read(0x8000), 2); // 8K bank 5 -> 16K bank 2
+        m.prg_write(0x8000, 0x07); // R7
+        m.prg_write(0x8001, 3);
+        assert_eq!(m.prg_read(0xA000), 1);
+        m.prg_write(0x8000, 0x0F); // RF
+        m.prg_write(0x8001, 9);
+        assert_eq!(m.prg_read(0xC000), 4); // mode 0: RF at $C000
+        m.prg_write(0x8000, 0x46); // mode 1 + R6
+        assert_eq!(m.prg_read(0x8000), 4); // RF at $8000
+        assert_eq!(m.prg_read(0xC000), 2); // R6 at $C000
+        assert_eq!(m.prg_read(0xE000), 7); // last fixed
+        m.prg_write(0xC000, 1); // latch
+        m.prg_write(0xE001, 0); // enable
+        m.prg_write(0xC001, 0); // scanline mode + reload
+        m.scanline(0); // reload 1
+        m.scanline(0); // 1 -> 0, IRQ
+        assert!(m.irq_active());
+        m.prg_write(0xE000, 0); // ack + disable
+        assert!(!m.irq_active());
+    }
+
+    #[test]
+    fn sunsoft3_banks_mirroring_and_irq() {
+        let rom = synth_rom(67, 4, 4); // 64K PRG (4 x 16K), 32K CHR
+        let mut m = Sunsoft3::new(&rom);
+        m.prg_write(0xF800, 2);
+        assert_eq!(m.prg_read(0x8000), 2);
+        assert_eq!(m.prg_read(0xC000), 3); // last fixed
+        m.prg_write(0x8800, 4); // 2K CHR slot 0
+        assert_eq!(m.chr_read(0x0000), 64 + 1); // bank 4 -> 8K bank 1
+        m.prg_write(0xE800, 0);
+        assert_eq!(m.mirroring(), 1); // vertical
+        m.prg_write(0xE800, 1);
+        assert_eq!(m.mirroring(), 0); // horizontal
+        m.prg_write(0xE800, 2);
+        assert_eq!(m.name_table(0, false), Some(0));
+        m.prg_write(0xC800, 0x00); // IRQ high
+        m.prg_write(0xC800, 0x03); // IRQ low -> 3
+        m.prg_write(0xD800, 0x10); // start counting
+        m.cpu_cycle(4); // 3->2->1->0->wrap
+        assert!(m.irq_active());
+        m.prg_write(0x8000, 0); // ack
+        assert!(!m.irq_active());
+    }
+
+    #[test]
+    fn fme7_banks_mirroring_and_irq() {
+        let rom = synth_rom(69, 8, 8); // 128K = 16 x 8K PRG, 64K CHR
+        let mut m = Fme7::new(&rom);
+        m.prg_write(0x8000, 0x09);
+        m.prg_write(0xA000, 5);
+        assert_eq!(m.prg_read(0x8000), 2);
+        m.prg_write(0x8000, 0x0A);
+        m.prg_write(0xA000, 3);
+        assert_eq!(m.prg_read(0xA000), 1);
+        assert_eq!(m.prg_read(0xE000), 7); // last fixed
+        m.prg_write(0x8000, 0x00);
+        m.prg_write(0xA000, 4);
+        assert_eq!(m.chr_read(0x0000), 64); // 1K bank 4 -> 8K bank 0
+        m.prg_write(0x8000, 0x0C);
+        m.prg_write(0xA000, 0);
+        assert_eq!(m.mirroring(), 0); // horizontal
+        m.prg_write(0xA000, 1);
+        assert_eq!(m.mirroring(), 1); // vertical
+        m.prg_write(0xA000, 2);
+        assert_eq!(m.name_table(0, false), Some(0));
+        m.prg_write(0x8000, 0x0E);
+        m.prg_write(0xA000, 0x02); // counter low
+        m.prg_write(0x8000, 0x0F);
+        m.prg_write(0xA000, 0x00); // counter high -> 2
+        m.prg_write(0x8000, 0x0D);
+        m.prg_write(0xA000, 0x81); // IRQ + counter enable
+        m.cpu_cycle(3); // 2->1->0->wrap
+        assert!(m.irq_active());
+        m.prg_write(0x8000, 0x0D);
+        m.prg_write(0xA000, 0x81); // ack
+        assert!(!m.irq_active());
     }
 }

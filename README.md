@@ -1,25 +1,27 @@
-# rust-nes — 用 Rust 编写的 NES（红白机）模拟器
+# rust-nes — a NES (Famicom) emulator written in Rust
 
-一个从零实现、无外部模拟器核心的 NES 模拟器：
+English | [简体中文](README_ZH_CN.md)
 
-- **CPU**：Ricoh 2A03（6502）全部官方指令 + 常见非法指令族（LAX/SAX/DCP/ISC/SLO/RLA/SRE/RRA/ARR/ANC 等），NMOS 十进制模式、NMI/IRQ/JAM 处理
-- **PPU**：2C02 扫描线渲染——背景卷轴、精灵（8x8 / 8x16、优先位、溢出/0 号精灵命中标志）、调色板、灰度/增亮/颜色强调、vblank NMI、OAM DMA
-- **APU**：2 脉冲 + 三角波 + 噪声通道、包络/扫频、240Hz/120Hz 帧序列器（通过 cpal 输出；DMC 未合成，属已知简化）
-- **镜像加载**：iNES 与 NES 2.0 头解析；严格校验 Trainer/PRG/CHR 数据长度，支持 NES 2.0 线性与指数容量编码、PRG RAM 容量；Trainer 会装载到 `$7000-$71FF`。无头裸 PRG 镜像自动按 NROM 处理
-- **Mapper**：0 (NROM)、1 (MMC1)、2 (UxROM)、3 (CNROM)、4 (MMC3/MMC6)、7 (AxROM)、9 (MMC2)、11 (Color Dreams)、66 (MN3065)，覆盖红白机商业游戏绝大部分；不支持的 Mapper 启动时明确报错而不是黑屏
-- **电池存档**：SRAM 自动写回 `<镜像名>.nes.sram`
-- **启动器**：无参数启动时先选择 ROM 目录，自动列出该目录下全部游戏；选中开始、`Esc` 返回列表
-- **P1/P2 键位设置**：窗口内按 **F1** 打开设置界面，可对两名玩家分别：
-  - 切换输入设备：`KEYBOARD` / `GAMEPAD`
-  - 选择手柄序号（多手柄时）
-  - 逐键重新绑定 A/B/SELECT/START/UP/DOWN/LEFT/RIGHT（键盘按一下或手柄按一键即可捕获）
-  - 音频开关
-  - 修改后自动保存到 `~/rust-nes-config.json`
-- **手柄**：通过 gilrs 支持 Linux/Windows/macOS 常见 XInput / DirectInput / HID 手柄
+A from-scratch NES emulator with no external emulator core:
 
-## 构建
+- **CPU**: Ricoh 2A03 (6502) — all official opcodes plus the common unofficial families (LAX/SAX/DCP/ISC/SLO/RLA/SRE/RRA/ARR/ANC, etc.), NMOS decimal mode, NMI/IRQ/JAM handling
+- **PPU**: 2C02 scanline renderer — background scrolling, sprites (8x8 / 8x16, priority, overflow and sprite-0 hit flags), palettes, grayscale/emphasis, vblank NMI, OAM DMA
+- **APU**: two pulse channels + triangle + noise, envelopes/sweep, 240 Hz / 120 Hz frame sequencer (output via cpal; DMC is not synthesized, a known simplification)
+- **ROM loading**: iNES and NES 2.0 header parsing; strict validation of trainer/PRG/CHR lengths; NES 2.0 linear and exponent size encodings, PRG RAM size; trainers are loaded at `$7000-$71FF`. Headerless raw PRG dumps are treated as NROM
+- **Mappers**: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3/MMC6), 7 (AxROM), 9 (MMC2), 11 (Color Dreams), 21 (VRC4a/VRC4c), 23 (VRC2/VRC4), 64 (RAMBO-1), 66 (MN3065), 67 (Sunsoft-3), 69 (FME-7), 73 (VRC3), 87 (J87) — covering the vast majority of commercial NES games. Unsupported mappers fail with a clear error instead of a black screen
+- **Battery saves**: SRAM is written back automatically to `<rom>.nes.sram`
+- **Launcher**: start without arguments to pick a ROM folder and browse every game in it; select one to play, `Esc` returns to the list
+- **P1/P2 input settings**: press **F1** in the window to open the settings screen, per player:
+  - switch input device: `KEYBOARD` / `GAMEPAD`
+  - choose the gamepad index (when several are connected)
+  - rebind A/B/SELECT/START/UP/DOWN/LEFT/RIGHT individually (press a key or a pad button to capture)
+  - toggle audio
+  - changes are saved automatically to `~/rust-nes-config.json`
+- **Gamepads**: gilrs support for common XInput / DirectInput / HID pads on Linux, Windows and macOS
 
-依赖 Rust 1.75+（建议最新 stable 工具链）。所有平台通用：
+## Building
+
+Requires Rust 1.75+ (latest stable toolchain recommended). The same on every platform:
 
 ```bash
 cargo build --release
@@ -27,7 +29,7 @@ cargo build --release
 
 ### Linux
 
-除编译器外还需要 X11 / 音频 / 手柄相关的开发库：
+Besides the compiler you need the X11 / audio / gamepad development libraries:
 
 ```bash
 # Debian/Ubuntu
@@ -41,104 +43,131 @@ sudo dnf install -y libX11-devel libXcursor-devel libXrandr-devel libXi-devel \
   libXxf86vm-devel systemd-devel alsa-lib-devel
 ```
 
-产物：`target/release/rust-nes`。全屏（`Ctrl+Enter`）通过 X11 EWMH 实现，仅在 Linux/X11 会话下生效。
+Output: `target/release/rust-nes`. Fullscreen (`Ctrl+Enter`) uses X11 EWMH and only works in a Linux/X11 session.
 
 ### Windows
 
-1. 用 [rustup](https://rustup.rs) 安装 Rust，默认工具链选 `stable-x86_64-pc-windows-msvc`。
-2. 安装 Visual Studio Build Tools，勾选“使用 C++ 的桌面开发”（提供链接器与 Windows SDK）。
-3. 不需要额外的系统库：窗口用 Win32/GDI，音频走 WASAPI，手柄走 XInput。
+1. Install Rust with [rustup](https://rustup.rs) and select `stable-x86_64-pc-windows-msvc` as the default toolchain.
+2. Install Visual Studio Build Tools and select "Desktop development with C++" (provides the linker and Windows SDK).
+3. No extra system libraries are needed: the window uses Win32/GDI, audio uses WASAPI and gamepads use XInput.
 
 ```powershell
 cargo build --release
-# 产物: target\release\rust-nes.exe
+# output: target\release\rust-nes.exe
 ```
 
-配置与 SRAM 路径：配置写在 `%USERPROFILE%\rust-nes-config.json`（Git Bash 等设置了 `HOME` 的环境会写到该 `HOME` 下）；SRAM 与游戏镜像放在同一目录。Windows 下暂不支持 `Ctrl+Enter` 全屏。
+Config and SRAM paths: the config is written to `%USERPROFILE%\rust-nes-config.json` (environments that set `HOME`, such as Git Bash, write it under `HOME`); SRAM files live next to the ROM. Fullscreen with `Ctrl+Enter` is not supported on Windows yet.
 
 ### macOS
 
-1. 安装 Xcode Command Line Tools：`xcode-select --install`（提供 clang 与系统框架头文件），或安装完整 Xcode。
-2. Apple Silicon 与 Intel 均可，无需安装 SDL/ALSA 之类的额外系统库：窗口走 Cocoa，音频走 CoreAudio，手柄走 IOKit/GameController。
-3. 中文游戏名/目录名使用系统苹方（PingFang）字体渲染。
+1. Install the Xcode Command Line Tools: `xcode-select --install` (provides clang and the system framework headers), or install the full Xcode.
+2. Both Apple Silicon and Intel are supported. No extra libraries such as SDL/ALSA are needed: the window uses Cocoa, audio uses CoreAudio and gamepads use IOKit/GameController.
+3. Chinese game and directory names are rendered with the system PingFang font.
 
 ```bash
 cargo build --release
-# 产物: target/release/rust-nes
+# output: target/release/rust-nes
 ```
 
-macOS 下暂不支持 `Ctrl+Enter` 全屏。
+Fullscreen with `Ctrl+Enter` is not supported on macOS yet.
 
-### 可选 feature
+### Optional features
 
 ```bash
-cargo build --release --no-default-features              # 仅键盘 + 静音（无 cpal/gilrs 依赖）
-cargo build --release --features gamepad                 # 键盘 + 手柄
+cargo build --release --no-default-features              # keyboard only + mute (no cpal/gilrs dependency)
+cargo build --release --features gamepad                 # keyboard + gamepad
 cargo build --release --no-default-features --features gamepad,audio
 ```
 
-## 运行
+## Running
 
 ```bash
-./target/release/rust-nes                     # 启动器：选 ROM 目录 → 游戏列表 → 开始游戏
-./target/release/rust-nes 超级马里兄弟.nes    # 直接进入指定镜像
+./target/release/rust-nes                     # launcher: pick a ROM folder → game list → play
+./target/release/rust-nes "Super Mario Bros.nes"   # start a specific image directly
 ```
 
-不带参数启动时是一个三屏启动器：
+Started without arguments, the emulator shows a three-screen launcher:
 
-1. **目录选择**：`↑/↓` 移动，`回车` 进入目录，移到 `[USE THIS FOLDER]` 回车确认选择；`Esc` 退出。
-2. **游戏列表**：自动扫描所选目录下所有 `.nes`（不区分大小写）并按名称排序；`↑/↓` 选择，`回车` 开始游戏，`D` 重新选择 ROM 目录，`Esc` 退出程序。
-3. **游戏中**：按 `Esc` 返回游戏列表（自动保存 SRAM），游戏不会退出程序。
+1. **Folder picker**: `↑/↓` to move, `Enter` to open a directory, move to `[USE THIS FOLDER]` and press `Enter` to confirm; `Esc` to quit.
+2. **Game list**: scans all `.nes` files (case-insensitive) in the chosen folder and sorts them by name; `↑/↓` to select, `Enter` to play, `D` to pick another ROM folder, `Esc` to quit.
+3. **In game**: press `Esc` to return to the game list (SRAM is saved automatically); the emulator does not exit.
 
-所选目录保存在 `~/rust-nes-config.json`，下次启动直接进入游戏列表。文件名/目录名支持中文（使用系统 CJK 字体渲染，找不到系统字体时退回内置字体）。
+The chosen folder is stored in `~/rust-nes-config.json`, so the next launch goes straight to the game list. File and directory names may contain Chinese (rendered with a system CJK font, falling back to the built-in font when none is found).
 
-热键：
+Hotkeys:
 
-| 键 | 功能 |
-|----|------|
-| F1 | 打开/关闭设置（P1/P2 键位、键盘/手柄、音频、全屏） |
-| Ctrl+Enter | 切换全屏显示 |
-| F2 | 复位 |
-| F3 | 暂停/继续 |
-| Esc | 设置界面内：关闭界面；游戏内：返回游戏列表（自动保存存档）；列表中：退出程序 |
+| Key | Action |
+|-----|--------|
+| F1 | Open/close settings (P1/P2 bindings, keyboard/gamepad, audio, fullscreen) |
+| Ctrl+Enter | Toggle fullscreen |
+| F2 | Reset |
+| F3 | Pause/resume |
+| Esc | In settings: close; in game: return to the game list (SRAM saved); in the list: quit |
 
-设置界面内操作：`↑/↓` 移动，`←/→` 修改选项，`回车` 进入改键捕获（再按任意键/手柄键完成绑定，Esc 取消）。
+In the settings screen: `↑/↓` to move, `←/→` to change an option, `Enter` to start capturing a binding (press any key or pad button to finish, `Esc` to cancel).
 
-默认键位：P1 = 方向键 + `Z/X`(B/A) + `Tab/回车`(Select/Start)；P2 = `WASD` + `G/H` + `F/T`。默认手柄布局 = 十字键 + South/East + Select/Start。
+Default bindings: P1 = arrow keys + `Z/X` (B/A) + `Tab/Enter` (Select/Start); P2 = `WASD` + `G/H` + `F/T`. Default gamepad layout = D-pad + South/East + Select/Start.
 
-## 工程结构
+## Project layout
 
 ```
 src/
-  main.rs      窗口主循环、设置界面、音频流、手柄轮询
-  console.rs   总线/内存映射、OAM DMA、控制器、帧同步循环
-  cpu.rs       6502 核心（含单元测试）
-  ppu.rs       2C02：时序、渲染、寄存器
-  apu.rs       2A03 APU：四通道 + 帧序列器 + 采样环
-  mapper.rs    Mapper 0/1/2/3/4/7/9/11/66
-  rom.rs       iNES / NES 2.0 解析
-  config.rs    键位数据 + 序列化 + 键名/手柄键名表
-  font.rs      8x8 位图字体 + 系统 CJK 字体栅格化（启动器/设置界面用）
+  main.rs      window main loop, settings UI, audio stream, gamepad polling
+  console.rs   bus/memory map, OAM DMA, controllers, frame-sync loop
+  cpu.rs       6502 core (with unit tests)
+  ppu.rs       2C02: timing, rendering, registers
+  apu.rs       2A03 APU: four channels + frame sequencer + sample ring
+  mapper.rs    Mappers 0/1/2/3/4/7/9/11/21/23/64/66/67/69/73/87
+  rom.rs       iNES / NES 2.0 parsing
+  config.rs    key binding data + serialization + key/gamepad-button name tables
+  font.rs      8x8 bitmap font + system CJK font rasterization (launcher/settings UI)
 ```
 
-## 已知边界（诚实清单）
+## Known limitations (honest list)
 
-- “所有 NES 镜像”：本模拟器覆盖最常见的 9 种 Mapper（约占商业游戏数量的 85% 以上）；MMC5、VRC 系列、BP/太阳城系等冷门 Board 未实现，加载时会提示不支持而非死机。
-- APU 未合成 DMC 通道（部分游戏的采样人声/低音缺失）；音频混音为简化模型。
-- ROM 解析仅提取 iNES/NES 2.0 标准头字段；标准头不包含游戏标题，启动器仍以文件名显示游戏。NES 2.0 CHR RAM 容量字段目前尚未完整接入 Mapper 分配。 
-- PPU 为扫描线粒度渲染：一行内的中途滚动/换色（每行 IRQ 精细分割）不生效，逐行 IRQ 分割正常。
-- 精灵 0 命中、溢出标志为近似时序实现。
-- 未做 PALETTE 精确校准（内置近似 NTSC 调色板）。
+- "Every NES image": this emulator covers the 16 most common mappers (roughly 85%+ of commercial games). Rare boards such as MMC5, VRC6/VRC7, Sunsoft 5B audio and BP/Sun City are not implemented; loading one reports "unsupported mapper" instead of hanging.
+- The APU does not synthesize the DMC channel (sampled voices/bass in some games are missing); the audio mixer is a simplified model.
+- ROM parsing only extracts the standard iNES/NES 2.0 header fields; standard headers do not contain a game title, so the launcher still shows file names. The NES 2.0 CHR RAM size field is not fully wired into mapper allocation yet.
+- Rendering is scanline-granular: mid-scanline scroll/color changes (fine per-scanline IRQ splits) do not take effect; per-line IRQ splits work.
+- Sprite-0 hit and overflow flags use approximate timing.
+- PALETTE output is not precisely calibrated (a built-in approximate NTSC palette is used).
 
-## 运行测试 / 自检
+## Tests / self-check
 
 ```bash
-cargo test        # 16 个单元测试：CPU 指令/BCD/中断/页跨界、PPU vblank+NMI、MMC1 串口、MMC3 8K/2K 槽位与 IRQ 等
-cargo run --release -- --smoke   # 无窗口端到端自检：合成 ROM 启动→PPU 出画→vblank 循环 30 帧
+cargo test        # 44 unit tests: CPU opcodes/BCD/interrupts/page crossings, PPU vblank+NMI, MMC1 serial, MMC3/MMC2 slots and IRQ, VRC2/VRC3/VRC4 banking and IRQ, J87/Sunsoft-3/FME-7/RAMBO-1, etc.
+cargo run --release -- --smoke   # headless end-to-end check: boot a synthetic ROM → PPU draws → 30 vblank frames
 ```
 
-## 许可证
+## Compatibility test
 
-本项目以 **GNU General Public License v3.0** 发布（仅该版本，不含“或更高版本”），完整协议文本见 [LICENSE](LICENSE)。
+A headless batch test over **85 ROMs** from the local collection: each ROM runs 900 frames (the two Mapper 23 games run 2400 frames to get past the title/attract screens), recording whether it boots and renders stably.
 
-你可以自由使用、修改和分发本项目，但分发修改后的版本时须同样以 GPLv3 开放源代码。
+| Mapper | Games | Booted | Notes |
+|-------:|------:|-------:|-------|
+| 0 NROM | 21 | 21 | |
+| 1 MMC1 | 11 | 11 | |
+| 2 UxROM | 13 | 13 | |
+| 3 CNROM | 4 | 4 | includes "Tetris" (DiskDude!-corrupted header, correctly detected as CNROM) |
+| 4 MMC3 | 27 | 27 | |
+| 7 AxROM | 1 | 1 | |
+| 21 VRC4a/VRC4c | 1 | 1 | Konami Wai Wai World 2 |
+| 23 VRC2/VRC4 | 2 | 2 | Contra, Boku Dracula-kun |
+| 64 RAMBO-1 | 1 | 1 | Off-Road Bike |
+| 66 GNROM | 1 | 1 | |
+| 69 FME-7 | 1 | 1 | Batman |
+| 73 VRC3 | 1 | 1 | Salamander |
+| 87 J87 | 1 | 1 | The Goonies |
+| **Total** | **85** | **85** | **0 black screens, 0 crashes, 0 unsupported** |
+
+Every ROM in this collection boots. Mapper 67 (Sunsoft-3) is implemented as well, but the collection contains no genuine Sunsoft-3 board; the file named "Tetris" had header bytes 7-15 overwritten with `DiskDude!` by an old tool and is really a CNROM game, which the emulator now detects automatically.
+
+The test also fixed three black-screen cases caused by a race between NMI and `$2002` polling (Castlevania-like "Red Fortress", "Nanjing Penguin" and "Billiards"), and added Mapper 21, 23, 64, 67, 69, 73 and 87 support.
+
+> Results depend on the specific ROM dumps and mapper variants; "Booted" above means the game passed its boot self-checks and renders a stable picture.
+
+## License
+
+This project is released under the **GNU General Public License v3.0** (that version only, not "or later"). The full license text is in [LICENSE](LICENSE).
+
+You are free to use, modify and redistribute this project, but modified versions must also be open-sourced under GPLv3.

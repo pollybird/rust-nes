@@ -128,7 +128,10 @@ impl Rom {
         }
 
         let flags6 = data[6];
-        let flags7 = data[7];
+        // "DiskDude!" is a well-known old-tool corruption: it overwrites
+        // header bytes 7-15, so flags7 (and the mapper high nibble) is
+        // garbage. Treat it as zero; the low nibble in flags6 is still valid.
+        let flags7 = if &data[7..16] == b"DiskDude!" { 0 } else { data[7] };
         let is_nes20 = (flags7 & 0x0C) == 0x08;
 
         let trainer = flags6 & 0x04 != 0;
@@ -248,6 +251,17 @@ mod tests {
         data[7] = flags7;
         data.extend(payload);
         data
+    }
+
+    #[test]
+    fn diskdude_header_is_ignored() {
+        // The mapper low nibble says 3 (CNROM), but an old tool overwrote
+        // header bytes 7-15 with "DiskDude!", corrupting the high nibble.
+        let mut data = ines(2, 0, 0x31, 0x44, vec![0; 2 * PRG_BANK_SIZE]);
+        data[7..16].copy_from_slice(b"DiskDude!");
+        let rom = Rom::parse(&data).unwrap();
+        assert_eq!(rom.info.mapper, 3);
+        assert!(!rom.info.is_nes20);
     }
 
     #[test]

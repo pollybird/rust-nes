@@ -139,6 +139,7 @@ impl Console {
             } else {
                 let spent = cpu.step(self);
                 self.apu.advance(spent);
+                self.mapper.cpu_cycle(spent);
                 dots += (spent as u64) * 3;
             }
             while dots >= 341 && !self.ppu.frame_complete {
@@ -209,7 +210,9 @@ impl Bus for Console {
             }
             0x4018..=0x5FFF => 0,
             0x6000..=0x7FFF => {
-                if !self.mapper.sram_enabled() {
+                if let Some(v) = self.mapper.prg_ram_read(addr) {
+                    v
+                } else if !self.mapper.sram_enabled() {
                     0
                 } else {
                     let i = (addr - 0x6000) as usize % self.sram.len().max(1);
@@ -250,7 +253,10 @@ impl Bus for Console {
             }
             0x4018..=0x5FFF => {}
             0x6000..=0x7FFF => {
-                if self.mapper.sram_enabled() && !self.sram.is_empty() {
+                if !self.mapper.prg_ram_write(addr, val)
+                    && self.mapper.sram_enabled()
+                    && !self.sram.is_empty()
+                {
                     let i = (addr - 0x6000) as usize % self.sram.len();
                     self.sram[i] = val;
                 }
