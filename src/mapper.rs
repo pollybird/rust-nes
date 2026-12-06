@@ -28,7 +28,6 @@ pub trait Mapper {
     fn irq_active(&self) -> bool {
         false
     }
-    fn irq_ack(&mut self) {}
     /// Called once per visible scanline (0..239)
     fn scanline(&mut self, _line: u16) {}
     /// Called once per executed instruction with the CPU cycles it consumed.
@@ -47,17 +46,6 @@ pub trait Mapper {
     }
     /// PPU palette-space access, for MMC2/4 latching
     fn palette_access(&mut self, _addr: u16, _read: bool) {}
-}
-
-/// Helper: mirror a bank index into a rom of given size (unused today).
-#[allow(dead_code)]
-#[inline]
-fn mirrored_offset(bank_addr: usize, rom: &[u8]) -> usize {
-    if rom.is_empty() {
-        0
-    } else {
-        bank_addr % rom.len()
-    }
 }
 
 // ============================ NROM (0) =============================
@@ -108,7 +96,6 @@ impl Mapper for Nrom {
 pub struct Mmc1 {
     prg: Vec<u8>,
     chr: Vec<u8>, // rom or 8/16KB ram
-    sram: Vec<u8>,
     bit_cnt: u8,
     shift: u8,
     ctrl: u8,
@@ -122,7 +109,6 @@ impl Mmc1 {
         Mmc1 {
             prg: rom.prg.clone(),
             chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
-            sram: vec![0u8; 8192],
             bit_cnt: 0,
             shift: 0,
             ctrl: 0x0C, // SRAM enabled, default mirror
@@ -198,9 +184,6 @@ impl Mapper for Mmc1 {
                 self.shift = 0;
                 self.load_register(addr, v);
             }
-        } else if addr >= 0x6000 && self.sram_enabled() {
-            let i = (addr - 0x6000) as usize % self.sram.len();
-            self.sram[i] = val;
         }
     }
     fn chr_read(&mut self, addr: u16) -> u8 {
@@ -355,14 +338,12 @@ pub struct Mmc3 {
     cmd: u8,
     chr_invert: bool,
     prg_swap: bool,
-    prg_protect: bool,
     mir: u8,
     // IRQ
     counter: u8,
     latch: u8,
     enable: bool,
     irq_request: bool,
-    is_mmc6: bool,
 }
 
 impl Mmc3 {
@@ -374,18 +355,12 @@ impl Mmc3 {
             cmd: 0,
             chr_invert: false,
             prg_swap: false,
-            prg_protect: false,
             mir: if rom.info.mirroring_vertical { 1 } else { 0 },
             counter: 0,
             latch: 0,
             enable: false,
             irq_request: false,
-            is_mmc6: rom.info.mapper == 121 || rom.info.submapper == 1 && rom.info.mapper == 4,
         }
-    }
-    fn prg_at(&self, bank8k: usize) -> usize {
-        let b = bank8k;
-        b.wrapping_mul(0x2000)
     }
     fn read_prg_slot(&self, slot: usize, offset: usize) -> u8 {
         // slot: 0=$8000, 1=$A000, 2=$C000, 3=$E000
@@ -467,7 +442,6 @@ impl Mapper for Mmc3 {
                 self.regs[(self.cmd & 7) as usize] = val;
             }
             0xA000 => self.mir = if val & 1 == 0 { 1 } else { 0 },
-            0xA001 => self.prg_protect = val & 0x80 != 0,
             0xC000 => self.latch = val,
             0xC001 => {
                 // reload from the latch on the next clock and acknowledge
@@ -499,10 +473,6 @@ impl Mapper for Mmc3 {
     }
     fn irq_active(&self) -> bool {
         self.irq_request
-    }
-    fn irq_ack(&mut self) {
-        // re-arming happens on the next $C002/$C003 write; here just clear
-        self.irq_request = false;
     }
     fn scanline(&mut self, _line: u16) {
         // reload when the counter hits zero, otherwise decrement; an IRQ is
@@ -717,9 +687,6 @@ impl Mapper for Vrc4 {
     fn irq_active(&self) -> bool {
         self.irq_pending
     }
-    fn irq_ack(&mut self) {
-        self.irq_pending = false;
-    }
     fn cpu_cycle(&mut self, cycles: u32) {
         if !self.irq_enable {
             return;
@@ -827,9 +794,6 @@ impl Mapper for Vrc3 {
     }
     fn irq_active(&self) -> bool {
         self.irq_pending
-    }
-    fn irq_ack(&mut self) {
-        self.irq_pending = false;
     }
     fn cpu_cycle(&mut self, cycles: u32) {
         if !self.irq_enable {
@@ -1113,9 +1077,6 @@ impl Mapper for Rambo1 {
     fn irq_active(&self) -> bool {
         self.irq_pending
     }
-    fn irq_ack(&mut self) {
-        self.irq_pending = false;
-    }
     fn scanline(&mut self, _line: u16) {
         if !self.irq_mode_cycle {
             self.clock_irq();
@@ -1234,9 +1195,6 @@ impl Mapper for Sunsoft3 {
     }
     fn irq_active(&self) -> bool {
         self.irq_pending
-    }
-    fn irq_ack(&mut self) {
-        self.irq_pending = false;
     }
     fn cpu_cycle(&mut self, cycles: u32) {
         if !self.irq_counting {
@@ -1366,9 +1324,6 @@ impl Mapper for Fme7 {
     fn irq_active(&self) -> bool {
         self.irq_pending
     }
-    fn irq_ack(&mut self) {
-        self.irq_pending = false;
-    }
     fn cpu_cycle(&mut self, cycles: u32) {
         if self.irq_control & 0x80 == 0 {
             return;
@@ -1435,20 +1390,24 @@ impl Mapper for Axrom {
     }
 }
 
-// ============================ MMC2 (9, approx) =============================
+// ======================== MMC2 (9, approx) ==========================
+//
+// Punch-Out uses 8 KB PRG banks: $8000/$A000 are switchable, $C000-$FFFF is
+// fixed to the last 16 KB. CHR latching is approximated from pattern-table
+// fetch addresses (tiles $FD/$FE); mirroring is fixed by the header. There is
+// no Punch-Out ROM in the local test set, so this board is unverified.
 
 pub struct Mmc2 {
     prg: Vec<u8>,
     chr: Vec<u8>,
-    reg0: u8, // 8K at $A000
-    reg1: u8, // 8K at $C000
-    l1a: u8,  // selected after $3F08 read
-    l1b: u8,  // after $3F18
-    l2a: u8,  // after $3F10
-    l2b: u8,  // after $3F1B
-    sel1: bool, // current first 4K latch: false=l1a
-    sel2: bool,
-    mode: u8,
+    pg0: u8, // 8K at $8000
+    pg1: u8, // 8K at $A000
+    l0_fd: u8,
+    l0_fe: u8,
+    l1_fd: u8,
+    l1_fe: u8,
+    sel0: bool, // false = $FD bank, true = $FE bank
+    sel1: bool,
     mir: u8,
 }
 
@@ -1457,16 +1416,15 @@ impl Mmc2 {
         Mmc2 {
             prg: rom.prg.clone(),
             chr: rom.chr.clone(),
-            reg0: 0,
-            reg1: 0,
-            l1a: 0,
-            l1b: 0,
-            l2a: 0,
-            l2b: 0,
+            pg0: 0,
+            pg1: 0,
+            l0_fd: 0,
+            l0_fe: 0,
+            l1_fd: 0,
+            l1_fe: 0,
+            sel0: false,
             sel1: false,
-            sel2: false,
-            mode: 0,
-            mir: 0,
+            mir: if rom.info.mirroring_vertical { 1 } else { 0 },
         }
     }
 }
@@ -1478,56 +1436,47 @@ impl Mapper for Mmc2 {
         if n == 0 {
             return 0;
         }
-        let bank = match a / 0x2000 {
-            0 => 0, // fixed first 16K
-            1 => 2 * (self.reg0 as usize % n),
-            2 => 2 * (self.reg0 as usize % n) + 1,
-            3 => 2 * (self.reg1 as usize % n),
-            4 => 2 * (self.reg1 as usize % n) + 1,
-            _ => n - 1,
+        let slot = a / 0x2000;
+        let bank = match slot {
+            0 => self.pg0 as usize % n,
+            1 => self.pg1 as usize % n,
+            // $C000-$FFFF is fixed to the last 16 KB (banks n-2, n-1).
+            _ => n.saturating_sub(2) + (slot - 2),
         };
-        self.prg[(bank * 0x2000 + a % 0x2000) % self.prg.len()]
+        self.prg[(bank % n) * 0x2000 + a % 0x2000]
     }
     fn prg_write(&mut self, addr: u16, val: u8) {
         match addr {
-            0x8000..=0x9FFF => self.reg0 = val,
-            0xA000..=0xBFFF => self.reg1 = val,
-            0xC000..=0xC7FF => self.l1a = val,
-            0xC800..=0xCFFF => self.l1b = val,
-            0xD000..=0xD7FF => self.l2a = val,
-            0xD800..=0xDFFF => self.l2b = val,
-            0xE000..=0xE7FF => self.mode = val,
-            0xE800..=0xFFFF => self.mir = val,
+            0xA000..=0xAFFF => self.pg0 = val,
+            0xB000..=0xBFFF => self.pg1 = val,
+            0xC000..=0xCFFF => self.l0_fd = val,
+            0xD000..=0xDFFF => self.l0_fe = val,
+            0xE000..=0xEFFF => self.l1_fd = val,
+            0xF000..=0xFFFF => self.l1_fe = val,
             _ => {}
         }
     }
     fn chr_read(&mut self, addr: u16) -> u8 {
         let a = (addr & 0x1FFF) as usize;
-        let bank: usize = if a < 0x1000 {
-            if self.mode & 1 != 0 {
-                if self.sel2 {
-                    self.l2b as usize
-                } else {
-                    self.l2a as usize
-                }
-            } else if self.sel1 {
-                self.l1b as usize
+        // Latch when the PPU fetches tile $FD or $FE (high-byte fetch).
+        match a & 0x1FF8 {
+            0x0FD8 => self.sel0 = false,
+            0x0FE8 => self.sel0 = true,
+            0x1FD8 => self.sel1 = false,
+            0x1FE8 => self.sel1 = true,
+            _ => {}
+        }
+        let bank = if a < 0x1000 {
+            if self.sel0 {
+                self.l0_fe
             } else {
-                self.l1a as usize
+                self.l0_fd
             }
+        } else if self.sel1 {
+            self.l1_fe
         } else {
-            if self.mode & 1 != 0 {
-                if self.sel1 {
-                    self.l1b as usize
-                } else {
-                    self.l1a as usize
-                }
-            } else if self.sel2 {
-                self.l2b as usize
-            } else {
-                self.l2a as usize
-            }
-        };
+            self.l1_fd
+        } as usize;
         if self.chr.len() < 0x1000 {
             return self.chr.get(a % self.chr.len().max(1)).copied().unwrap_or(0);
         }
@@ -1535,31 +1484,7 @@ impl Mapper for Mmc2 {
     }
     fn chr_write(&mut self, _a: u16, _v: u8) {}
     fn mirroring(&self) -> u8 {
-        match self.mir & 3 {
-            0 => 1,
-            1 => 0,
-            2 => 2, // one-screen lower: handled by name_table? approximate vertical
-            _ => 2,
-        }
-    }
-    fn name_table(&self, _raw: u8, _x_right: bool) -> Option<u8> {
-        match self.mir & 3 {
-            2 => Some(0), // one-screen lower
-            3 => Some(1), // one-screen upper
-            _ => None,
-        }
-    }
-    fn palette_access(&mut self, addr: u16, read: bool) {
-        if !read {
-            return;
-        }
-        match addr & 0x1F {
-            0x08 => self.sel1 = false,
-            0x18 => self.sel1 = true,
-            0x10 => self.sel2 = false,
-            0x1B => self.sel2 = true,
-            _ => {}
-        }
+        self.mir
     }
 }
 
@@ -1570,6 +1495,7 @@ pub struct ColorDreams {
     chr: Vec<u8>,
     prg_bank: u8,
     chr_bank: u8,
+    mir: u8,
 }
 
 impl ColorDreams {
@@ -1579,6 +1505,8 @@ impl ColorDreams {
             chr: if rom.chr.is_empty() { vec![0u8; 8192] } else { rom.chr.clone() },
             prg_bank: 0,
             chr_bank: 0,
+            // Mapper 11 boards do not control mirroring; it comes from the header.
+            mir: if rom.info.mirroring_vertical { 1 } else { 0 },
         }
     }
 }
@@ -1614,7 +1542,7 @@ impl Mapper for ColorDreams {
         }
     }
     fn mirroring(&self) -> u8 {
-        0
+        self.mir
     }
 }
 
@@ -1676,6 +1604,21 @@ impl Mapper for Mn3065 {
 // ============================ factory =============================
 
 pub fn create(rom: &Rom) -> Result<Box<dyn Mapper>, String> {
+    // Reject headers whose PRG ROM is too small for the board before any
+    // bank arithmetic can go out of bounds (e.g. a 16 KB mapper-66 cart).
+    if rom.prg.len() < 0x4000 {
+        return Err(format!(
+            "PRG ROM 太小（{} 字节），至少需要 16KB",
+            rom.prg.len()
+        ));
+    }
+    if matches!(rom.info.mapper, 7 | 66) && rom.prg.len() < 0x8000 {
+        return Err(format!(
+            "Mapper {} 需要至少 32KB PRG ROM（当前 {} 字节）",
+            rom.info.mapper,
+            rom.prg.len()
+        ));
+    }
     let m = match rom.info.mapper {
         0 => Box::new(Nrom::new(rom)) as Box<dyn Mapper>,
         1 => Box::new(Mmc1::new(rom)),
@@ -2120,5 +2063,39 @@ mod tests {
         m.prg_write(0x8000, 0x0D);
         m.prg_write(0xA000, 0x81); // ack
         assert!(!m.irq_active());
+    }
+
+    #[test]
+    fn factory_rejects_undersized_prg() {
+        // GNROM (66) maps 32K banks; a header claiming 16K must be rejected
+        // instead of indexing out of bounds.
+        assert!(create(&synth_rom(66, 1, 0)).is_err());
+        assert!(create(&synth_rom(66, 2, 0)).is_ok());
+        assert!(create(&synth_rom(7, 1, 0)).is_err());
+    }
+
+    #[test]
+    fn mmc2_uses_8k_slots_and_fixed_last_16k() {
+        let mut rom = synth_rom(9, 8, 2); // 128 KB PRG = 16 x 8K banks
+        // Stamp each 8K bank with its own index so the mapping is observable.
+        for b in 0..16 {
+            rom.prg[b * 0x2000] = b as u8;
+        }
+        let mut m = Mmc2::new(&rom);
+        m.prg_write(0xA000, 5);
+        m.prg_write(0xB000, 7);
+        assert_eq!(m.prg_read(0x8000), 5);
+        assert_eq!(m.prg_read(0xA000), 7);
+        // $C000-$FFFF is fixed to the last 16 KB (8K banks 14 and 15).
+        assert_eq!(m.prg_read(0xC000), 14);
+        assert_eq!(m.prg_read(0xE000), 15);
+    }
+
+    #[test]
+    fn color_dreams_uses_header_mirroring() {
+        let mut rom = synth_rom(11, 2, 2);
+        rom.info.mirroring_vertical = true;
+        let m = ColorDreams::new(&rom);
+        assert_eq!(m.mirroring(), 1);
     }
 }

@@ -210,9 +210,9 @@ impl Pulse {
             }
             3 => {
                 self.period = (self.period & 0xFF) | (((val & 7) as u16) << 8);
-                if self.enabled {
-                    self.length = LENGTH_TABLE[(val >> 3) as usize];
-                }
+                // The length counter is loaded by any write to $4003, even
+                // while the channel is disabled; $4015 only gates the output.
+                self.length = LENGTH_TABLE[(val >> 3) as usize];
                 self.seq = 0;
                 self.env_start = true;
             }
@@ -296,9 +296,8 @@ impl Triangle {
             }
             3 => {
                 self.period = (self.period & 0xFF) | (((val as u16) & 7) << 8);
-                if self.enabled {
-                    self.length = LENGTH_TABLE[(val >> 3) as usize];
-                }
+                // Loaded regardless of the $4015 enable bit.
+                self.length = LENGTH_TABLE[(val >> 3) as usize];
                 self.linear_reload = true;
             }
             _ => {}
@@ -405,9 +404,8 @@ impl Noise {
                 self.short_mode = val & 0x80 != 0;
             }
             3 => {
-                if self.enabled {
-                    self.length = LENGTH_TABLE[(val >> 3) as usize];
-                }
+                // Loaded regardless of the $4015 enable bit.
+                self.length = LENGTH_TABLE[(val >> 3) as usize];
                 self.env_start = true;
             }
             _ => {}
@@ -662,5 +660,33 @@ impl Apu {
             0.0
         };
         ((pulse + tnd) * 1.5).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writing_4003_loads_length_while_disabled() {
+        let mut apu = Apu::new();
+        // The channel starts disabled; a $4003 write still loads length.
+        apu.write(0x4003, 0x08); // length index 1
+        assert_eq!(apu.p1.length, LENGTH_TABLE[1]);
+        apu.write(0x4007, 0x08);
+        assert_eq!(apu.p2.length, LENGTH_TABLE[1]);
+        // Enabling through $4015 must not touch the already loaded counter.
+        apu.write(0x4015, 0x03);
+        assert_eq!(apu.p1.length, LENGTH_TABLE[1]);
+        assert_eq!(apu.p2.length, LENGTH_TABLE[1]);
+    }
+
+    #[test]
+    fn triangle_and_noise_load_length_while_disabled() {
+        let mut apu = Apu::new();
+        apu.write(0x400B, 0x08);
+        assert_eq!(apu.tri.length, LENGTH_TABLE[1]);
+        apu.write(0x400F, 0x08);
+        assert_eq!(apu.noise.length, LENGTH_TABLE[1]);
     }
 }

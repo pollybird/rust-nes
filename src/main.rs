@@ -413,8 +413,13 @@ fn main() {
     // ---- window ----
     let scale = cfg.scale.max(1).min(6) as usize;
     let mut window = create_window(scale);
-    window.set_target_fps(60);
-    window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
+    // The APU produces samples from CPU cycles, so the video loop must run at
+    // the real NTSC frame rate (60.0988 Hz) instead of a rounded 60 Hz or the
+    // audio ring slowly drains. `limit_update_rate` cannot express a
+    // fractional rate, so pacing is done manually below.
+    const NTSC_FPS: f64 = 60.0988;
+    let frame_time = std::time::Duration::from_secs_f64(1.0 / NTSC_FPS);
+    let mut next_frame = std::time::Instant::now() + frame_time;
 
     #[cfg(feature = "gamepad")]
     let mut pads: Pads = gilrs::Gilrs::new().ok();
@@ -692,6 +697,29 @@ fn main() {
                     present(&mut window, &fb, W, H, &mut out);
                 }
             }
+        }
+
+        // Pace the loop at the NTSC rate. While playing, if the audio ring is
+        // running dry, skip the wait so the next frame refills it. Without an
+        // audio device the ring is never fed, so keep strict pacing.
+        let audio_low = if audio_rate.is_some() {
+            match (&screen, &session) {
+                (Screen::Play, Some(s)) if !s.paused && !ui.open => {
+                    ring.lock().map(|r| r.buf.len() < 1024).unwrap_or(false)
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let now = std::time::Instant::now();
+        if !audio_low && next_frame > now {
+            std::thread::sleep(next_frame - now);
+            next_frame += frame_time;
+        } else {
+            // Either the ring needs data or we fell behind: resync the deadline
+            // instead of accumulating a sleep debt.
+            next_frame = now + frame_time;
         }
 
         // once the list (or picker) is on screen, drop the game console

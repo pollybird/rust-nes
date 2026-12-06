@@ -60,6 +60,12 @@ pub struct Ppu {
     /// the vblank edge would otherwise never observe the flag: NMI would be
     /// taken before it. A couple of instructions of latency lets polling loops
     /// (`LDA $2002 / BPL`) see the flag at least once per frame.
+    ///
+    /// Known technical debt: this is a scheduling workaround, not cycle-exact
+    /// hardware behavior. The delay is counted in instructions (roughly 4-8
+    /// CPU cycles depending on the opcodes executed), and the real fix is to
+    /// align the PPU to the CPU cycle at instruction start and timestamp the
+    /// vblank/NMI edge. `nmi_grace_latency` below pins the current behavior.
     nmi_grace: u8,
     nmi_level_prev: bool,
 
@@ -202,9 +208,11 @@ impl Ppu {
                     self.x = val & 7;
                     self.t = (self.t & 0xFFE0) | ((val >> 3) as u16);
                 } else {
-                    self.t = (self.t & 0xF41F)
-                        | ((((val >> 3) as u16) & 0x1F) << 5)
-                        | ((val as u16 & 1) << 11);
+                    // Second write: fine Y (t bits 12-14) comes from val bits
+                    // 0-2, coarse Y (t bits 5-9) from val bits 3-7. Nametable
+                    // bits are left to $2000; they must not be touched here.
+                    self.t = (self.t & 0x8FFF) | (((val as u16) & 0x07) << 12);
+                    self.t = (self.t & 0xFC1F) | (((val as u16) & 0xF8) << 2);
                 }
                 self.write_flip = !self.write_flip;
             }
@@ -480,7 +488,10 @@ impl Ppu {
             // sprites are rendered in OAM-index order; lower index = higher priority
             for i in 0..64usize {
                 let sy = self.oam[i * 4] as i16;
-                let row_rel = y as i16 - sy;
+                // OAM Y is the scanline *above* the sprite's top row: sprite
+                // data is delayed by one scanline on real hardware, so a sprite
+                // with Y=0 first appears on line 1.
+                let row_rel = y as i16 - sy - 1;
                 if row_rel < 0 || row_rel >= sp_h as i16 {
                     continue;
                 }
@@ -591,6 +602,24 @@ mod tests {
     use crate::mapper::Nrom;
 
     #[test]
+    fn nmi_grace_latency_is_two_instruction_polls() {
+        // Pins the documented workaround: NMI is deferred by exactly two
+        // instruction-boundary polls (~4-8 CPU cycles) after the vblank edge.
+        let mut ppu = Ppu::new();
+        ppu.ctrl = PPU_NMI;
+        for _ in 0..240 {
+            ppu.end_of_scanline();
+        }
+        assert!(ppu.vblank());
+        let mut polls = 0;
+        while !ppu.take_nmi() {
+            polls += 1;
+            assert!(polls < 4, "NMI delayed more than two polls");
+        }
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
     fn vblank_sets_status_and_nmi() {
         let mut ppu = Ppu::new();
         let mut mapper = Nrom::default_nrom();
@@ -662,5 +691,42 @@ mod tests {
         assert_eq!(ppu.reg_read(7, &mut m), 0x55);
         ppu.v = 0x3F01;
         assert_eq!(ppu.reg_read(7, &mut m), 0x21);
+    }
+
+    #[test]
+    fn scroll_second_write_sets_fine_y_and_keeps_nametable() {
+        let mut ppu = Ppu::new();
+        let mut m = Nrom::default_nrom();
+        // $2000 picks nametable 2; $2005 must not clobber those bits.
+        ppu.reg_write(0, 0x02, &mut m);
+        ppu.reg_write(5, 0x00, &mut m); // coarse X = 0, fine X = 0
+        ppu.reg_write(5, 0x1D, &mut m); // val 0b0001_1101: coarse Y 3, fine Y 5
+        assert_eq!(ppu.t & 0x001F, 0, "coarse x");
+        assert_eq!((ppu.t >> 5) & 0x1F, 3, "coarse y");
+        assert_eq!((ppu.t >> 12) & 0x07, 5, "fine y");
+        assert_eq!((ppu.t >> 10) & 0x03, 2, "nametable from $2000 preserved");
+    }
+
+    #[test]
+    fn sprites_are_drawn_one_scanline_below_oam_y() {
+        // Real hardware delays sprite data by one scanline: a sprite with OAM
+        // Y=10 first appears on line 11. Battletoads' 1-pixel sprite-0 marker
+        // depends on this exact offset.
+        let mut ppu = Ppu::new();
+        let mut m = Nrom::default_nrom();
+        m.chr_write(1 * 16, 0xFF); // tile 1, row 0, plane 0 fully opaque
+        ppu.ctrl = 0; // sprite pattern table $0000, 8x8 sprites
+        ppu.mask = 0x10; // sprites on
+        ppu.oam[0] = 10; // Y
+        ppu.oam[1] = 1; // tile
+        ppu.oam[2] = 0; // attributes
+        ppu.oam[3] = 8; // X (avoid the left-edge clip)
+        ppu.pal[0] = 0x0F;
+        ppu.pal[0x11] = 0x30;
+        let mut fb = vec![0u32; FB_WIDTH * FB_HEIGHT];
+        ppu.render_line(10, &mut m, &mut fb);
+        assert_eq!(fb[10 * FB_WIDTH + 8], NES_PALETTE[0x0F], "line 10 is above the sprite");
+        ppu.render_line(11, &mut m, &mut fb);
+        assert_eq!(fb[11 * FB_WIDTH + 8], NES_PALETTE[0x30], "line 11 is the sprite's first row");
     }
 }

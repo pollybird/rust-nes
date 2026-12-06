@@ -1,6 +1,7 @@
 //! MOS 6502 CPU emulation: all official opcodes plus the common NMOS illegal
-//! opcode families (LAX/SAX/DCP/ISC/SLO/RLA/SRE/RRA/ARR/ANC/...), NMOS decimal
-//! mode, NMI/IRQ handling, JAM lockup.
+//! opcode families (LAX/SAX/DCP/ISC/SLO/RLA/SRE/RRA/ARR/ANC/...),
+//! NMI/IRQ handling, JAM lockup. The 2A03 in the NES ignores the decimal flag,
+//! so ADC/SBC always operate in binary like real hardware.
 
 pub trait Bus {
     fn read(&mut self, addr: u16) -> u8;
@@ -292,7 +293,7 @@ const TABLE: [Op; 256] = {
     t[0xC8] = op(AM::Imp, 2); // INY
     t[0xC9] = op(AM::Imm, 2); // CMP
     t[0xCA] = op(AM::Imp, 2); // DEX
-    t[0xCB] = op(AM::Imm, 2); // ANX
+    t[0xCB] = op(AM::Imm, 2); // SBX
     t[0xCC] = op(AM::Abs, 4); // CPY
     t[0xCD] = op(AM::Abs, 4); // CMP
     t[0xCE] = op(AM::Abs, 6); // DEC
@@ -354,27 +355,15 @@ const TABLE: [Op; 256] = {
     t
 };
 
-/// Opcodes that gain +1 cycle when the effective address crosses a page (reads only).
+/// Opcodes that gain +1 cycle when the effective address crosses a page.
+///
+/// Derived from the opcode table instead of a hand-maintained list: only reads
+/// using absolute,X / absolute,Y / (indirect),Y take the penalty. Those have a
+/// base cycle count of 4, while stores (5) and read-modify-write/illegal
+/// read-combine opcodes (7) never do. Immediates have no effective address.
 const fn page_crossable(op: u8) -> bool {
-    matches!(
-        op,
-        0x01 | 0x05 | 0x0D | 0x11 | 0x15 | 0x19 | 0x1D
-        | 0x21 | 0x25 | 0x2D | 0x31 | 0x35 | 0x39 | 0x3D
-        | 0x41 | 0x45 | 0x4D | 0x51 | 0x55 | 0x59 | 0x5D
-        | 0x61 | 0x65 | 0x6D | 0x71 | 0x75 | 0x79 | 0x7D
-        | 0xA1 | 0xA5 | 0xA9 | 0xAD | 0xB1 | 0xB5 | 0xB9 | 0xBD
-        | 0xC1 | 0xC5 | 0xC9 | 0xCD | 0xD1 | 0xD5 | 0xD9 | 0xDD
-        | 0xE1 | 0xE5 | 0xE9 | 0xED | 0xF1 | 0xF5 | 0xF9 | 0xFD
-        // illegal read-modify/combine that use the value
-        | 0x03 | 0x07 | 0x0F | 0x13 | 0x17 | 0x1B | 0x1F
-        | 0x23 | 0x27 | 0x2F | 0x33 | 0x37 | 0x3B | 0x3F
-        | 0x43 | 0x47 | 0x4F | 0x53 | 0x57 | 0x5B | 0x5F
-        | 0x63 | 0x67 | 0x6F | 0x73 | 0x77 | 0x7B | 0x7F
-        | 0xC3 | 0xC7 | 0xCF | 0xD3 | 0xD7 | 0xDB | 0xDF
-        | 0xE3 | 0xE7 | 0xEF | 0xF3 | 0xF7 | 0xFB | 0xFF
-        | 0xA3 | 0xA7 | 0xAF | 0xB3 | 0xB7 | 0xBF
-        | 0xBB | 0xCB
-    )
+    let e = TABLE[op as usize];
+    matches!(e.mode, AM::AbsX | AM::AbsY | AM::IdY) && e.cycles == 4
 }
 
 impl Cpu6502 {
@@ -615,11 +604,11 @@ impl Cpu6502 {
             0x84 | 0x8C | 0x94 => bus.write(addr, self.y),
             // SAX
             0x83 | 0x87 | 0x8F | 0x97 => bus.write(addr, self.a & self.x),
-            // SHA
+            // SHA (a.k.a. AHX): stores A & X & (high byte + 1). It does not
+            // touch the stack pointer (only TAS writes SP).
             0x93 | 0x9F => {
                 let v = (self.a & self.x) & ((addr >> 8) as u8).wrapping_add(1);
-                bus.write(addr.wrapping_add(if opcode == 0x93 { (self.y as u16) & 0 } else { 0 }), v);
-                self.sp = v;
+                bus.write(addr, v);
             }
             // SHY
             0x9C => {
@@ -841,11 +830,14 @@ impl Cpu6502 {
                 self.set_flag(FLAG_V, bit6 ^ bit5 == 1);
                 self.set_flag(FLAG_C, bit6 == 1);
             }
-            // ANX / XAA: NOP-ish with value
+            // SBX (0xCB): X = (A & X) - imm, carry set when (A & X) >= imm
             0xCB => {
                 let v = bus.read(addr);
-                self.x = self.a & self.x & v;
-                self.zn(self.x);
+                let base = self.a & self.x;
+                let res = base.wrapping_sub(v);
+                self.set_flag(FLAG_C, base >= v);
+                self.x = res;
+                self.zn(res);
             }
             0x8B => {
                 let _ = bus.read(addr);
@@ -964,56 +956,17 @@ impl Cpu6502 {
     }
 
     fn adc(&mut self, v: u8) {
-        if self.flag(FLAG_D) {
-            let a = self.a;
-            let c = self.flag(FLAG_C) as u8;
-            let mut lo = (a & 0x0f) + (v & 0x0f) + c;
-            let mut hi = (a >> 4) + (v >> 4);
-            let mut carry = false;
-            if lo > 9 {
-                hi += 1;
-                lo = (lo + 6) & 0x0F;
-            }
-            if hi > 9 {
-                hi = (hi + 6) & 0x0F;
-                carry = true;
-            }
-            let res = ((hi << 4) | (lo & 0x0f)) & 0xFF;
-            self.set_flag(FLAG_V, ((a ^ v) & (a ^ res) & 0x80) != 0);
-            self.set_flag(FLAG_C, carry);
-            self.a = res;
-            self.zn(self.a);
-        } else {
-            let sum = self.a as u16 + v as u16 + self.flag(FLAG_C) as u16;
-            self.set_flag(FLAG_V, (!(self.a ^ v) & (self.a ^ (sum as u8)) & 0x80) != 0);
-            self.set_flag(FLAG_C, sum > 0xFF);
-            self.a = sum as u8;
-            self.zn(self.a);
-        }
+        // The 2A03 has no BCD adder: D is ignored and the operation is always
+        // binary (unlike the NMOS 6502).
+        let sum = self.a as u16 + v as u16 + self.flag(FLAG_C) as u16;
+        self.set_flag(FLAG_V, (!(self.a ^ v) & (self.a ^ (sum as u8)) & 0x80) != 0);
+        self.set_flag(FLAG_C, sum > 0xFF);
+        self.a = sum as u8;
+        self.zn(self.a);
     }
 
     fn sbc(&mut self, v: u8) {
-        if self.flag(FLAG_D) {
-            let a = self.a;
-            let borrow = (!self.flag(FLAG_C)) as u8;
-            let mut lo = (a & 0x0f) as i16 - (v & 0x0f) as i16 - borrow as i16;
-            let mut hi = (a >> 4) as i16 - (v >> 4) as i16;
-            if lo < 0 {
-                lo -= 6;
-                hi -= 1;
-            }
-            if hi < 0 {
-                hi -= 6;
-            }
-            let borrow_out = hi < 0;
-            let res = (((hi & 0x0f) << 4) | (lo & 0x0f)) as u8;
-            self.set_flag(FLAG_V, ((a ^ v) & (a ^ res) & 0x80) != 0);
-            self.set_flag(FLAG_C, !borrow_out);
-            self.a = res;
-            self.zn(self.a);
-        } else {
-            self.adc(!v);
-        }
+        self.adc(!v);
     }
 }
 
@@ -1074,9 +1027,38 @@ mod tests {
     }
 
     #[test]
-    fn adc_decimal() {
+    fn sha_does_not_clobber_stack_pointer() {
         let mut bus = ram();
-        bus.m[0x0000] = 0xF8; // SED
+        bus.m[0x0000] = 0x9F; // SHA $0200,Y
+        bus.m[0x0001] = 0x00;
+        bus.m[0x0002] = 0x02;
+        let mut c = Cpu6502::new();
+        c.a = 0xFF;
+        c.x = 0xFF;
+        c.y = 0x00;
+        c.sp = 0xFD;
+        c.step(&mut bus);
+        assert_eq!(c.sp, 0xFD, "SHA must not write the stack pointer");
+        assert_eq!(bus.m[0x0200], 0xFF & 0x03);
+    }
+
+    #[test]
+    fn sbx_subtracts_immediate() {
+        let mut bus = ram();
+        bus.m[0x0000] = 0xCB; // SBX #$05
+        bus.m[0x0001] = 0x05;
+        let mut c = Cpu6502::new();
+        c.a = 0x3F;
+        c.x = 0x1F; // A & X = 0x1F
+        c.step(&mut bus);
+        assert_eq!(c.x, 0x1A);
+        assert!(c.flag(FLAG_C));
+    }
+
+    #[test]
+    fn adc_ignores_decimal_mode_on_2a03() {
+        let mut bus = ram();
+        bus.m[0x0000] = 0xF8; // SED (the 2A03 ignores it)
         bus.m[0x0001] = 0xA9;
         bus.m[0x0002] = 0x09;
         bus.m[0x0003] = 0x69;
@@ -1085,8 +1067,27 @@ mod tests {
         c.step(&mut bus);
         c.step(&mut bus);
         c.step(&mut bus);
-        assert_eq!(c.a, 0x10, "BCD 09+01=10");
+        // BCD would give 0x10; real 2A03 hardware gives binary 0x0A.
+        assert_eq!(c.a, 0x0A);
         assert!(!c.flag(FLAG_C));
+    }
+
+    #[test]
+    fn sbc_ignores_decimal_mode_on_2a03() {
+        let mut bus = ram();
+        bus.m[0x0000] = 0xF8; // SED
+        bus.m[0x0001] = 0xA9; // LDA #$15
+        bus.m[0x0002] = 0x15;
+        bus.m[0x0003] = 0x38; // SEC
+        bus.m[0x0004] = 0xE9; // SBC #$09
+        bus.m[0x0005] = 0x09;
+        let mut c = Cpu6502::new();
+        c.step(&mut bus); // SED
+        c.step(&mut bus); // LDA #$15
+        c.step(&mut bus); // SEC
+        c.step(&mut bus); // SBC #$09
+        // BCD would give 0x06; binary is 0x0C.
+        assert_eq!(c.a, 0x0C);
     }
 
     #[test]

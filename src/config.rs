@@ -33,6 +33,13 @@ impl PlayerConfig {
             pad_index: 0,
         }
     }
+
+    /// A hand-edited config file may carry shorter binding arrays; pad them so
+    /// the settings UI can index all BTN_COUNT entries without panicking.
+    fn normalize(&mut self) {
+        self.keyboard.resize(BTN_COUNT, String::new());
+        self.gamepad.resize(BTN_COUNT, String::new());
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -79,10 +86,13 @@ impl Config {
 
     pub fn load() -> Config {
         let p = Self::path();
-        match std::fs::read_to_string(&p) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-            Err(_) => Config::default(),
-        }
+        let mut cfg: Config = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        cfg.p1.normalize();
+        cfg.p2.normalize();
+        cfg
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -223,4 +233,25 @@ pub fn name_to_pad_button(name: &str) -> Option<gilrs::Button> {
         "DPadUp" => DPadUp, "DPadDown" => DPadDown, "DPadLeft" => DPadLeft, "DPadRight" => DPadRight,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_binding_arrays_are_padded() {
+        let json = r#"{
+            "p1":{"source":"Keyboard","keyboard":["X"],"gamepad":[],"pad_index":0},
+            "p2":{"source":"Gamepad","keyboard":[],"gamepad":["South"],"pad_index":1},
+            "muted":false,"scale":3
+        }"#;
+        let mut cfg: Config = serde_json::from_str(json).unwrap();
+        cfg.p1.normalize();
+        cfg.p2.normalize();
+        assert_eq!(cfg.p1.keyboard.len(), BTN_COUNT);
+        assert_eq!(cfg.p1.gamepad.len(), BTN_COUNT);
+        assert_eq!(cfg.p2.keyboard.len(), BTN_COUNT);
+        assert_eq!(cfg.p2.gamepad.len(), BTN_COUNT);
+    }
 }

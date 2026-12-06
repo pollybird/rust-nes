@@ -4,11 +4,11 @@ English | [简体中文](README_ZH_CN.md)
 
 A from-scratch NES emulator with no external emulator core:
 
-- **CPU**: Ricoh 2A03 (6502) — all official opcodes plus the common unofficial families (LAX/SAX/DCP/ISC/SLO/RLA/SRE/RRA/ARR/ANC, etc.), NMOS decimal mode, NMI/IRQ/JAM handling
+- **CPU**: Ricoh 2A03 (6502) — all official opcodes plus the common unofficial families (LAX/SAX/DCP/ISC/SLO/RLA/SRE/RRA/ARR/ANC, etc.), binary ADC/SBC (the 2A03 ignores the decimal flag), NMI/IRQ/JAM handling
 - **PPU**: 2C02 scanline renderer — background scrolling, sprites (8x8 / 8x16, priority, overflow and sprite-0 hit flags), palettes, grayscale/emphasis, vblank NMI, OAM DMA
 - **APU**: two pulse channels + triangle + noise, envelopes/sweep, 240 Hz / 120 Hz frame sequencer (output via cpal; DMC is not synthesized, a known simplification)
 - **ROM loading**: iNES and NES 2.0 header parsing; strict validation of trainer/PRG/CHR lengths; NES 2.0 linear and exponent size encodings, PRG RAM size; trainers are loaded at `$7000-$71FF`. Headerless raw PRG dumps are treated as NROM
-- **Mappers**: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3/MMC6), 7 (AxROM), 9 (MMC2), 11 (Color Dreams), 21 (VRC4a/VRC4c), 23 (VRC2/VRC4), 64 (RAMBO-1), 66 (MN3065), 67 (Sunsoft-3), 69 (FME-7), 73 (VRC3), 87 (J87) — covering the vast majority of commercial NES games. Unsupported mappers fail with a clear error instead of a black screen
+- **Mappers**: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3/MMC6), 7 (AxROM), 9 (MMC2), 11 (Color Dreams), 21 (VRC4a/VRC4c), 23 (VRC2/VRC4), 64 (RAMBO-1), 66 (MN3065), 67 (Sunsoft-3), 69 (FME-7), 73 (VRC3), 87 (J87) — covering the boards used by the local test collection. Unsupported mappers fail with a clear error instead of a black screen
 - **Battery saves**: SRAM is written back automatically to `<rom>.nes.sram`
 - **Launcher**: start without arguments to pick a ROM folder and browse every game in it; select one to play, `Esc` returns to the list
 - **P1/P2 input settings**: press **F1** in the window to open the settings screen, per player:
@@ -92,7 +92,7 @@ Started without arguments, the emulator shows a three-screen launcher:
 2. **Game list**: scans all `.nes` files (case-insensitive) in the chosen folder and sorts them by name; `↑/↓` to select, `Enter` to play, `D` to pick another ROM folder, `Esc` to quit.
 3. **In game**: press `Esc` to return to the game list (SRAM is saved automatically); the emulator does not exit.
 
-The chosen folder is stored in `~/rust-nes-config.json`, so the next launch goes straight to the game list. File and directory names may contain Chinese (rendered with a system CJK font, falling back to the built-in font when none is found).
+The chosen folder is stored in `~/rust-nes-config.json`, so the next launch goes straight to the game list. File and directory names may contain Chinese (rendered with a system CJK font; if no CJK font is available, those glyphs are shown as blank).
 
 Hotkeys:
 
@@ -125,7 +125,8 @@ src/
 
 ## Known limitations (honest list)
 
-- "Every NES image": this emulator covers the 16 most common mappers (roughly 85%+ of commercial games). Rare boards such as MMC5, VRC6/VRC7, Sunsoft 5B audio and BP/Sun City are not implemented; loading one reports "unsupported mapper" instead of hanging.
+- "Every NES image": compatibility is measured, not guessed — all 85 ROMs in the local test collection boot and render at 2400 frames (see the compatibility table), and the 16 supported mappers cover the common boards (the sample is concentrated in mappers 0/1/2/4, so this is not a market-share claim). Rare boards such as MMC5, VRC6/VRC7, Sunsoft 5B audio and BP/Sun City are not implemented; loading one reports "unsupported mapper" instead of hanging.
+- NMI edge timing: the vblank NMI is deferred by two instruction polls (roughly 4-8 CPU cycles) so `$2002` polling loops can observe the flag. This is a documented scheduling workaround, not cycle-exact hardware timing; the intended fix is to align the PPU to the CPU cycle at instruction start.
 - The APU does not synthesize the DMC channel (sampled voices/bass in some games are missing); the audio mixer is a simplified model.
 - ROM parsing only extracts the standard iNES/NES 2.0 header fields; standard headers do not contain a game title, so the launcher still shows file names. The NES 2.0 CHR RAM size field is not fully wired into mapper allocation yet.
 - Rendering is scanline-granular: mid-scanline scroll/color changes (fine per-scanline IRQ splits) do not take effect; per-line IRQ splits work.
@@ -135,13 +136,13 @@ src/
 ## Tests / self-check
 
 ```bash
-cargo test        # 44 unit tests: CPU opcodes/BCD/interrupts/page crossings, PPU vblank+NMI, MMC1 serial, MMC3/MMC2 slots and IRQ, VRC2/VRC3/VRC4 banking and IRQ, J87/Sunsoft-3/FME-7/RAMBO-1, etc.
+cargo test        # 56 unit tests: CPU opcodes/interrupts/page crossings, PPU vblank+NMI/scroll registers/sprite Y offset, MMC1 serial, MMC3/MMC2 slots and IRQ, VRC2/VRC3/VRC4 banking and IRQ, J87/Sunsoft-3/FME-7/RAMBO-1, etc.
 cargo run --release -- --smoke   # headless end-to-end check: boot a synthetic ROM → PPU draws → 30 vblank frames
 ```
 
 ## Compatibility test
 
-A headless batch test over **85 ROMs** from the local collection: each ROM runs 900 frames (the two Mapper 23 games run 2400 frames to get past the title/attract screens), recording whether it boots and renders stably.
+A headless batch test over **85 ROMs** from the local collection, driven by [`examples/probe.rs`](examples/probe.rs): each ROM runs 2400 frames and the harness records whether it boots and renders stably. Run it with `cargo run --release --example probe -- <rom>...` (set `PROBE_FRAMES` to change the frame count).
 
 | Mapper | Games | Booted | Notes |
 |-------:|------:|-------:|-------|
@@ -150,7 +151,7 @@ A headless batch test over **85 ROMs** from the local collection: each ROM runs 
 | 2 UxROM | 13 | 13 | |
 | 3 CNROM | 4 | 4 | includes "Tetris" (DiskDude!-corrupted header, correctly detected as CNROM) |
 | 4 MMC3 | 27 | 27 | |
-| 7 AxROM | 1 | 1 | |
+| 7 AxROM | 1 | 1 | Battletoads (sprite-0 split) |
 | 21 VRC4a/VRC4c | 1 | 1 | Konami Wai Wai World 2 |
 | 23 VRC2/VRC4 | 2 | 2 | Contra, Boku Dracula-kun |
 | 64 RAMBO-1 | 1 | 1 | Off-Road Bike |
@@ -158,9 +159,9 @@ A headless batch test over **85 ROMs** from the local collection: each ROM runs 
 | 69 FME-7 | 1 | 1 | Batman |
 | 73 VRC3 | 1 | 1 | Salamander |
 | 87 J87 | 1 | 1 | The Goonies |
-| **Total** | **85** | **85** | **0 black screens, 0 crashes, 0 unsupported** |
+| **Total** | **85** | **85** | **0 crashes, 0 unsupported** |
 
-Every ROM in this collection boots. Mapper 67 (Sunsoft-3) is implemented as well, but the collection contains no genuine Sunsoft-3 board; the file named "Tetris" had header bytes 7-15 overwritten with `DiskDude!` by an old tool and is really a CNROM game, which the emulator now detects automatically.
+All 85 ROMs boot and render. Battletoads (Mapper 7, AxROM) previously spun on `BIT $2002 / BVC` waiting for a sprite-0 hit; it exposed two PPU bugs that are now fixed. First, the second `$2005` write was putting `val & 1` into the nametable bit and leaving fine Y (bits 12-14 of `t`) unchanged, so vertical scroll — and therefore the background position under the sprite-0 marker — drifted by up to 7 scanlines. Second, sprites were drawn one scanline too high: hardware delays sprite data by one scanline, so a sprite with OAM Y=10 first appears on line 11, not line 10. Mapper 67 (Sunsoft-3) is implemented as well, but the collection contains no genuine Sunsoft-3 board; the file named "Tetris" had header bytes 7-15 overwritten with `DiskDude!` by an old tool and is really a CNROM game, which the emulator now detects automatically.
 
 The test also fixed three black-screen cases caused by a race between NMI and `$2002` polling (Castlevania-like "Red Fortress", "Nanjing Penguin" and "Billiards"), and added Mapper 21, 23, 64, 67, 69, 73 and 87 support.
 

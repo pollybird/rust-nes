@@ -77,7 +77,7 @@ impl Console {
         };
         let mut ppu = Ppu::new();
         ppu.four_screen = four_screen;
-        let mut sram = vec![0u8; sram_size.max(8192)];
+        let mut sram = vec![0u8; sram_size];
         // iNES trainers are copied to CPU $7000-$71FF (SRAM offset $1000).
         if let Some(trainer) = rom.trainer_data.as_ref() {
             if trainer.len() == 512 && sram.len() >= 0x1200 {
@@ -136,6 +136,9 @@ impl Console {
                 self.pending_stall -= 1;
                 dots += 3;
                 self.apu.advance(1);
+                // OAM DMA stalls the CPU for 513 cycles; cycle-counting
+                // mappers (VRC4/FME-7) must see them too.
+                self.mapper.cpu_cycle(1);
             } else {
                 let spent = cpu.step(self);
                 self.apu.advance(spent);
@@ -212,10 +215,10 @@ impl Bus for Console {
             0x6000..=0x7FFF => {
                 if let Some(v) = self.mapper.prg_ram_read(addr) {
                     v
-                } else if !self.mapper.sram_enabled() {
+                } else if !self.mapper.sram_enabled() || self.sram.is_empty() {
                     0
                 } else {
-                    let i = (addr - 0x6000) as usize % self.sram.len().max(1);
+                    let i = (addr - 0x6000) as usize % self.sram.len();
                     self.sram[i]
                 }
             }

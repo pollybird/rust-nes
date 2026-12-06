@@ -4,11 +4,11 @@
 
 一个从零实现、无外部模拟器核心的 NES 模拟器：
 
-- **CPU**：Ricoh 2A03（6502）全部官方指令 + 常见非法指令族（LAX/SAX/DCP/ISC/SLO/RLA/SRE/RRA/ARR/ANC 等），NMOS 十进制模式、NMI/IRQ/JAM 处理
+- **CPU**：Ricoh 2A03（6502）全部官方指令 + 常见非法指令族（LAX/SAX/DCP/ISC/SLO/RLA/SRE/RRA/ARR/ANC 等），二进制 ADC/SBC（2A03 忽略十进制标志）、NMI/IRQ/JAM 处理
 - **PPU**：2C02 扫描线渲染——背景卷轴、精灵（8x8 / 8x16、优先位、溢出/0 号精灵命中标志）、调色板、灰度/增亮/颜色强调、vblank NMI、OAM DMA
 - **APU**：2 脉冲 + 三角波 + 噪声通道、包络/扫频、240Hz/120Hz 帧序列器（通过 cpal 输出；DMC 未合成，属已知简化）
 - **镜像加载**：iNES 与 NES 2.0 头解析；严格校验 Trainer/PRG/CHR 数据长度，支持 NES 2.0 线性与指数容量编码、PRG RAM 容量；Trainer 会装载到 `$7000-$71FF`。无头裸 PRG 镜像自动按 NROM 处理
-- **Mapper**：0 (NROM)、1 (MMC1)、2 (UxROM)、3 (CNROM)、4 (MMC3/MMC6)、7 (AxROM)、9 (MMC2)、11 (Color Dreams)、21 (VRC4a/VRC4c)、23 (VRC2/VRC4)、64 (RAMBO-1)、66 (MN3065)、67 (Sunsoft-3)、69 (FME-7)、73 (VRC3)、87 (J87)，覆盖红白机商业游戏绝大部分；不支持的 Mapper 启动时明确报错而不是黑屏
+- **Mapper**：0 (NROM)、1 (MMC1)、2 (UxROM)、3 (CNROM)、4 (MMC3/MMC6)、7 (AxROM)、9 (MMC2)、11 (Color Dreams)、21 (VRC4a/VRC4c)、23 (VRC2/VRC4)、64 (RAMBO-1)、66 (MN3065)、67 (Sunsoft-3)、69 (FME-7)、73 (VRC3)、87 (J87)，覆盖本机测试集合用到的 Board；不支持的 Mapper 启动时明确报错而不是黑屏
 - **电池存档**：SRAM 自动写回 `<镜像名>.nes.sram`
 - **启动器**：无参数启动时先选择 ROM 目录，自动列出该目录下全部游戏；选中开始、`Esc` 返回列表
 - **P1/P2 键位设置**：窗口内按 **F1** 打开设置界面，可对两名玩家分别：
@@ -92,7 +92,7 @@ cargo build --release --no-default-features --features gamepad,audio
 2. **游戏列表**：自动扫描所选目录下所有 `.nes`（不区分大小写）并按名称排序；`↑/↓` 选择，`回车` 开始游戏，`D` 重新选择 ROM 目录，`Esc` 退出程序。
 3. **游戏中**：按 `Esc` 返回游戏列表（自动保存 SRAM），游戏不会退出程序。
 
-所选目录保存在 `~/rust-nes-config.json`，下次启动直接进入游戏列表。文件名/目录名支持中文（使用系统 CJK 字体渲染，找不到系统字体时退回内置字体）。
+所选目录保存在 `~/rust-nes-config.json`，下次启动直接进入游戏列表。文件名/目录名支持中文（使用系统 CJK 字体渲染；找不到系统 CJK 字体时，中文会显示为空白）。
 
 热键：
 
@@ -125,7 +125,8 @@ src/
 
 ## 已知边界（诚实清单）
 
-- “所有 NES 镜像”：本模拟器覆盖最常见的 16 种 Mapper（约占商业游戏数量的 85% 以上）；MMC5、VRC6/VRC7、Sunsoft 5B 音源、BP/太阳城系等冷门 Board 未实现，加载时会提示不支持而非死机。
+- “所有 NES 镜像”：兼容性来自实测而非估算——本机测试集的 85 个 ROM 全部能在 2400 帧内启动并出画（见兼容性表格），已支持的 16 种 Mapper 覆盖常见 Board（样本集中在 Mapper 0/1/2/4，因此这不是市场份额结论）；MMC5、VRC6/VRC7、Sunsoft 5B 音源、BP/太阳城系等冷门 Board 未实现，加载时会提示不支持而非死机。
+- NMI 边沿时序：vblank NMI 会延迟两次指令轮询（约 4–8 个 CPU 周期），以便 `$2002` 轮询循环能观测到标志。这是已记录的技术债，并非周期精确的真机时序；彻底的修法是在指令开始时把 PPU 追平到当前 CPU 周期。
 - APU 未合成 DMC 通道（部分游戏的采样人声/低音缺失）；音频混音为简化模型。
 - ROM 解析仅提取 iNES/NES 2.0 标准头字段；标准头不包含游戏标题，启动器仍以文件名显示游戏。NES 2.0 CHR RAM 容量字段目前尚未完整接入 Mapper 分配。 
 - PPU 为扫描线粒度渲染：一行内的中途滚动/换色（每行 IRQ 精细分割）不生效，逐行 IRQ 分割正常。
@@ -135,13 +136,13 @@ src/
 ## 运行测试 / 自检
 
 ```bash
-cargo test        # 44 个单元测试：CPU 指令/BCD/中断/页跨界、PPU vblank+NMI、MMC1 串口、MMC3/MMC2 槽位与 IRQ、VRC2/VRC3/VRC4 分页与 IRQ、J87/Sunsoft-3/FME-7/RAMBO-1 等
+cargo test        # 56 个单元测试：CPU 指令/中断/页跨界、PPU vblank+NMI/滚动寄存器/精灵 Y 偏移、MMC1 串口、MMC3/MMC2 槽位与 IRQ、VRC2/VRC3/VRC4 分页与 IRQ、J87/Sunsoft-3/FME-7/RAMBO-1 等
 cargo run --release -- --smoke   # 无窗口端到端自检：合成 ROM 启动→PPU 出画→vblank 循环 30 帧
 ```
 
 ## 兼容性实测
 
-用本机收藏的 **85 个 ROM** 做无头批量测试：每个 ROM 运行 900 帧（Mapper 23 的两款延长到 2400 帧以越过标题/演示画面），统计是否成功启动并稳定出画。
+用本机收藏的 **85 个 ROM** 做无头批量测试，测试工具为 [`examples/probe.rs`](examples/probe.rs)：每个 ROM 运行 2400 帧，统计是否成功启动并稳定出画。运行方式：`cargo run --release --example probe -- <rom>...`（可用 `PROBE_FRAMES` 调整帧数）。
 
 | Mapper | 游戏数 | 启动成功 | 备注 |
 |-------:|-------:|---------:|------|
@@ -150,7 +151,7 @@ cargo run --release -- --smoke   # 无窗口端到端自检：合成 ROM 启动�
 | 2 UxROM | 13 | 13 | |
 | 3 CNROM | 4 | 4 | 含“俄罗斯方块”（DiskDude! 损坏头，已正确识别为 CNROM） |
 | 4 MMC3 | 27 | 27 | |
-| 7 AxROM | 1 | 1 | |
+| 7 AxROM | 1 | 1 | 忍者蛙（sprite-0 分屏） |
 | 21 VRC4a/VRC4c | 1 | 1 | 柯拉米世界2 |
 | 23 VRC2/VRC4 | 2 | 2 | 魂斗罗、王子外传 |
 | 64 RAMBO-1 | 1 | 1 | 越野机车 |
@@ -158,9 +159,9 @@ cargo run --release -- --smoke   # 无窗口端到端自检：合成 ROM 启动�
 | 69 FME-7 | 1 | 1 | 蝙蝠侠 |
 | 73 VRC3 | 1 | 1 | 沙罗曼蛇 |
 | 87 J87 | 1 | 1 | 七宝奇谋 |
-| **合计** | **85** | **85** | **0 黑屏、0 崩溃、0 不支持** |
+| **合计** | **85** | **85** | **0 崩溃、0 不支持** |
 
-本集合中的所有 ROM 均可启动。Mapper 67（Sunsoft-3）也已实现，但集合中没有真正的 67 板卡 ROM；命名为“俄罗斯方块”的文件因旧工具把头部字节 7-15 覆盖成 `DiskDude!`，实际应按 CNROM 处理，模拟器已自动纠正。
+85 个 ROM 全部可启动并稳定出画。忍者蛙（Mapper 7，AxROM）此前卡在 `BIT $2002 / BVC` 等待 sprite-0 hit 的循环里，它暴露出两个已修复的 PPU 问题：其一，第二次写 `$2005` 时错误地把 `val & 1` 写进命名表位、却没有更新 fine Y（`t` 的 12-14 位），导致纵向滚动——也就是 sprite-0 标记下方的背景位置——最多偏移 7 条扫描线；其二，精灵整体画高了一条扫描线，真机精灵数据延迟一条扫描线，OAM Y=10 的精灵首行应出现在第 11 行而非第 10 行。Mapper 67（Sunsoft-3）也已实现，但集合中没有真正的 67 板卡 ROM；命名为“俄罗斯方块”的文件因旧工具把头部字节 7-15 覆盖成 `DiskDude!`，实际应按 CNROM 处理，模拟器已自动纠正。
 
 测试过程中顺带修复了 3 个因 NMI 与 `$2002` 轮询时序冲突导致的黑屏问题（赤色要塞、南京企鹅、桌球），并补充了 Mapper 21、23、64、67、69、73、87 支持。
 
