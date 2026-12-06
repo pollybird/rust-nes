@@ -314,7 +314,7 @@ pub fn fill_rect(
         for x in x0..x1.min(w) {
             if blend {
                 let c = fb[y * w + x];
-                let mix = |a: u32, b: u32| (a / 2 + b / 2);
+                let mix = |a: u32, b: u32| a / 2 + b / 2;
                 fb[y * w + x] = (mix((c >> 16) & 0xFF, (color >> 16) & 0xFF) << 16)
                     | (mix((c >> 8) & 0xFF, (color >> 8) & 0xFF) << 8)
                     | mix(c & 0xFF, color & 0xFF);
