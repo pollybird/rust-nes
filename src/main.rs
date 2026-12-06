@@ -325,6 +325,40 @@ fn draw_list(
     draw_text(fb, LW, LH, 6, LH - 12, "ENTER START  D FOLDER  ESC QUIT", COL_HINT, 1);
 }
 
+/// Open the main window. The X input-method server (fcitx/ibus) is not always
+/// reachable right after login, and the emulator never needs text input, so a
+/// failed `XOpenIM` is retried and then bypassed instead of aborting.
+fn create_window(scale: usize) -> Window {
+    let open = || Window::new("rust-nes", W * scale, H * scale, WindowOptions::default());
+    let is_xim_error =
+        |e: &minifb::Error| matches!(e, minifb::Error::WindowCreate(m) if m.contains("XOpenIM"));
+    let mut last_err = match open() {
+        Ok(w) => return w,
+        Err(e) => e,
+    };
+    if !is_xim_error(&last_err) {
+        fatal(&format!("无法创建窗口: {:?}", last_err));
+        std::process::exit(1);
+    }
+    for attempt in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if attempt == 2 {
+            // still no XIM: disable it for this process and try again
+            std::env::set_var("XMODIFIERS", "@im=none");
+        }
+        match open() {
+            Ok(w) => return w,
+            Err(e) if is_xim_error(&e) => last_err = e,
+            Err(e) => {
+                fatal(&format!("无法创建窗口: {:?}", e));
+                std::process::exit(1);
+            }
+        }
+    }
+    fatal(&format!("无法创建窗口: {:?}", last_err));
+    std::process::exit(1);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--smoke" {
@@ -378,8 +412,7 @@ fn main() {
 
     // ---- window ----
     let scale = cfg.scale.max(1).min(6) as usize;
-    let mut window = Window::new("rust-nes", W * scale, H * scale, WindowOptions::default())
-        .expect("无法创建窗口");
+    let mut window = create_window(scale);
     window.set_target_fps(60);
     window.limit_update_rate(Some(std::time::Duration::from_micros(16600)));
 
